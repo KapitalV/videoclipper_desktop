@@ -79,7 +79,7 @@ class FastVideoRendererTests(unittest.TestCase):
 
     def test_audio_only_ingest_uses_low_bitrate_audio_format(self) -> None:
         with (
-            tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder,
+            tempfile.TemporaryDirectory() as folder,
             patch.object(yt_dlp, "YoutubeDL", FakeYoutubeDL),
             patch.object(video_renderer.ffmpeg_locator, "ffmpeg", return_value="ffmpeg.exe"),
         ):
@@ -92,7 +92,7 @@ class FastVideoRendererTests(unittest.TestCase):
 
     def test_section_download_applies_padding_and_720p_cap(self) -> None:
         with (
-            tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder,
+            tempfile.TemporaryDirectory() as folder,
             patch.object(yt_dlp, "YoutubeDL", FakeYoutubeDL),
         ):
             path, padded_start, padded_end = video_renderer.download_clip_section(

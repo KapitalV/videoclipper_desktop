@@ -96,7 +96,7 @@ class GroqWhisperServiceTests(unittest.TestCase):
             sleep_fn=delays.append,
             jitter_fn=lambda _low, _high: 0.25,
         )
-        with tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             audio_path = Path(folder) / "audio.mp3"
             audio_path.write_bytes(b"test audio")
             result = client.transcribe_file(audio_path)
@@ -112,7 +112,7 @@ class GroqWhisperServiceTests(unittest.TestCase):
     def test_rejects_an_upload_larger_than_25_mb_before_request(self) -> None:
         fake_client = FakeClient()
         client = service.GroqWhisperClient(api_key="test-key", client=fake_client)
-        with tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             audio_path = Path(folder) / "oversized.mp3"
             with audio_path.open("wb") as handle:
                 handle.seek(service.MAX_UPLOAD_BYTES)
@@ -123,7 +123,7 @@ class GroqWhisperServiceTests(unittest.TestCase):
         self.assertEqual(fake_client.transcriptions.calls, [])
 
     def test_oversized_flac_is_recompressed_before_chunking(self) -> None:
-        with tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             work_dir = Path(folder)
             source = work_dir / "source.mp4"
             source.write_bytes(b"source")

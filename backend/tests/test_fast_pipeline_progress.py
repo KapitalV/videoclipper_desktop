@@ -51,7 +51,7 @@ class FastPipelineProgressTests(unittest.TestCase):
         self.assertTrue(job.events[-1]["priority_complete"])
 
     def test_fast_url_ingest_downloads_audio_then_only_clip_sections(self) -> None:
-        with tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             project = Project(
                 id="project-fast",
@@ -177,7 +177,7 @@ class FastPipelineProgressTests(unittest.TestCase):
         self.assertTrue(all(clip.detection_provider == "Gemini AI (Cloud)" for clip in clips.values()))
 
     def test_url_rerender_uses_padded_section_and_relative_time(self) -> None:
-        with tempfile.TemporaryDirectory(dir="D:\\CodexTemp\\electroshorts") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             project = Project(
                 id="project-rerender",
