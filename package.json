@@ -1,0 +1,24 @@
+{
+  "name": "electroshorts",
+  "private": true,
+  "version": "1.0.0",
+  "description": "ElectroShorts - AI Shorts Studio for Windows (Tauri v2 + React + Python sidecar)",
+  "scripts": {
+    "dev": "tauri dev",
+    "dev:network": "node scripts/dev-network.mjs",
+    "build": "tauri build --target x86_64-pc-windows-msvc",
+    "tauri": "tauri",
+    "icons": "node scripts/generate_icon.mjs",
+    "build:sidecar": "python backend/build_sidecar.py",
+    "frontend:dev": "npm run dev --prefix frontend",
+    "frontend:build": "npm run build --prefix frontend",
+    "version:sync": "node scripts/version.mjs --sync",
+    "version:check": "node scripts/version.mjs --check",
+    "release:check": "node scripts/release-check.mjs",
+    "test:release": "node --test scripts/release-check.test.mjs",
+    "build:audit": "powershell -NoProfile -File scripts/build-desktop.ps1 -AuditBuild"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0"
+  }
+}

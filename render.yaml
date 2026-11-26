@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: electroshorts-license-server
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: "pip install -r license_server/requirements.txt"
+    startCommand: "uvicorn license_server.app:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: SUPABASE_URL
+        value: https://hacoqdttcnrkidxcshxq.supabase.co
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: LICENSE_ADMIN_TOKEN
+        sync: false
+      - key: LICENSE_KEY_HASH_PEPPER
+        sync: false
+      - key: LICENSE_RECEIPT_PRIVATE_KEY
+        sync: false

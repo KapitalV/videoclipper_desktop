@@ -1,0 +1,15 @@
+[package]
+name = "electroshorts-update-signer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+base64 = "=0.22.1"
+minisign = "=0.9.1"
+minisign-verify = "=0.2.5"
+semver = "1"
+
+[dev-dependencies]
+tempfile = "3"

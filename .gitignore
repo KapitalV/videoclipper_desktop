@@ -1,0 +1,45 @@
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+vite.config.ts.timestamp-*
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Bundled native binaries (built or downloaded per machine)
+src-tauri/binaries/electro-engine*/
+src-tauri/binaries/ffmpeg-*.exe
+src-tauri/binaries/ffprobe-*.exe
+src-tauri/binaries/runtime/
+
+# Python
+__pycache__/
+*.py[cod]
+build/
+backend/*.egg-info/
+.venv/
+.pytest_cache/
+
+# Local app data and workspace outputs
+*.db
+*.log
+.cargo/
+.license_vault
+.settings_vault
+.test-tmp-poly-type/
+.env
+.env.*
+!.env.example
+output/
+outputs/
+private-backups/
+tools/
+supabase/.temp/
+supabase/shared_key_ready.sql
+
+# Unrelated scratch workspace files
+scholarship-*/
+scholarship-*
+wadhwani-progress.md

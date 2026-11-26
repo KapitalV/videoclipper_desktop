@@ -1,0 +1,318 @@
+import type {
+  Clip,
+  EngineSettings,
+  JobEvent,
+  LicenseState,
+  Project,
+  OutputFormat,
+  PublishHistoryItem,
+  PublishResult,
+  UgcScript,
+} from "../types";
+
+/**
+ * Backend access layer. The engine runs on 127.0.0.1 with a port assigned by
+ * the Rust supervisor (base 18080); the port is resolved through the Tauri
+ * command `get_backend_connection` and cached. Plain browser development uses
+ * the same-origin Vite proxy so API, events and media work over the local network.
+ */
+
+interface BackendConnection { port: number; token: string; ready: boolean; error: string }
+let connection: BackendConnection | null = null;
+
+export function clearBackendCache(): void {
+  connection = null;
+}
+
+async function getBackendConnection(): Promise<BackendConnection> {
+  if (connection) return connection;
+  const { invoke, isTauri } = await import("@tauri-apps/api/core");
+  if (!isTauri()) {
+    if (!import.meta.env.DEV) throw new Error("Open ElectroShorts through the desktop application.");
+    return { port: 18080, token: "", ready: true, error: "" };
+  }
+  const current = await invoke<BackendConnection>("get_backend_connection");
+  if (!current.ready || current.port < 1 || !current.token) {
+    throw new Error(current.error || "The local engine is starting.");
+  }
+  connection = current;
+  return current;
+}
+
+export async function getBackendPort(): Promise<number> {
+  return (await getBackendConnection()).port;
+}
+
+export async function getBackendBase(): Promise<string> {
+  if (import.meta.env.DEV && typeof window !== "undefined") {
+    const { isTauri } = await import("@tauri-apps/api/core");
+    if (!isTauri()) return window.location.origin;
+  }
+  const port = await getBackendPort();
+  return `http://127.0.0.1:${port}`;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const base = await getBackendBase();
+  const current = await getBackendConnection();
+  const headers = new Headers(init?.headers);
+  if (current.token) headers.set("X-Electro-Token", current.token);
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, { ...init, headers, signal: init?.signal ?? AbortSignal.timeout(30_000) });
+  } catch (error) {
+    throw new ApiError(0, "ENGINE_UNREACHABLE", "ElectroShorts engine is not reachable. Is the app still starting up?");
+  }
+  if (!response.ok) {
+    if (response.status === 401) clearBackendCache();
+    let code = "HTTP_ERROR";
+    let message = `Request failed (HTTP ${response.status}).`;
+    try {
+      const payload = await response.json();
+      const detail = payload?.detail;
+      if (typeof detail === "string") {
+        message = detail;
+      } else if (detail && typeof detail === "object") {
+        code = detail.error ?? code;
+        message = detail.message ?? message;
+      }
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(response.status, code, message);
+  }
+  return (await response.json()) as T;
+}
+
+function jsonInit(method: string, body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+
+export interface HealthInfo {
+  status: string;
+  version: string;
+  ffmpeg: boolean;
+  face_tracking: {
+    available: boolean;
+    provider: string;
+    version: string;
+    error: string;
+  };
+  license: LicenseState;
+  settings: EngineSettings;
+}
+
+export const healthApi = {
+  check: () => request<HealthInfo>("/api/health"),
+};
+
+// ---------------------------------------------------------------------------
+// Licensing
+// ---------------------------------------------------------------------------
+
+export const licenseApi = {
+  status: () => request<LicenseState>("/api/license/status"),
+  activate: (licenseKey: string) =>
+    request<LicenseState>("/api/license/activate", jsonInit("POST", { license_key: licenseKey })),
+  revalidate: () => request<LicenseState>("/api/license/revalidate", jsonInit("POST", {})),
+  deactivate: () => request<LicenseState>("/api/license/deactivate", jsonInit("POST", {})),
+};
+
+// ---------------------------------------------------------------------------
+// Projects (local video-to-shorts pipeline)
+// ---------------------------------------------------------------------------
+
+export interface CreateProjectPayload {
+  source_type: "file" | "url";
+  source_value: string;
+  title?: string;
+  subtitle_style?: string;
+  subtitle_font?: string;
+  hw_encoder?: string;
+  processing_mode?: "offline" | "fast_cloud";
+  priority_clip_count?: number;
+  output_format: OutputFormat;
+}
+
+export const projectsApi = {
+  create: (payload: CreateProjectPayload) =>
+    request<{ project_id: string; job_id: string }>("/api/projects", jsonInit("POST", payload)),
+  list: () => request<Project[]>("/api/projects"),
+  get: (projectId: string) =>
+    request<Project & { clips: Clip[]; transcript?: { words: unknown[]; segments: unknown[] } | null }>(
+      `/api/projects/${projectId}`,
+    ),
+  remove: (projectId: string) => request<{ deleted: string }>(`/api/projects/${projectId}`, { method: "DELETE" }),
+  rerender: (clipId: string, options: { layout_type?: string; subtitle_style?: string; hw_encoder?: string }) =>
+    request<{ job_id: string; clip_id: string }>(`/api/clips/${clipId}/rerender`, jsonInit("POST", options)),
+};
+
+// ---------------------------------------------------------------------------
+// UGC avatar studio
+// ---------------------------------------------------------------------------
+
+export const ugcApi = {
+  script: (payload: { product_url: string; product_brief: string; tone: string; audience: string }) =>
+    request<{ script: UgcScript }>("/api/ugc/script", jsonInit("POST", payload)),
+  avatar: (payload: { script: UgcScript; avatar: Record<string, unknown>; lipsync_provider: string }) =>
+    request<{ job_id: string }>("/api/ugc/avatar", jsonInit("POST", payload)),
+};
+
+// ---------------------------------------------------------------------------
+// Dubbing
+// ---------------------------------------------------------------------------
+
+export const dubbingApi = {
+  start: (payload: {
+    source_type: "clip" | "file";
+    clip_id?: string;
+    file_path?: string;
+    target_language: string;
+    voice_id?: string;
+    ducking: boolean;
+    ducking_db: number;
+  }) => request<{ job_id: string }>("/api/dubbing", jsonInit("POST", payload)),
+};
+
+// ---------------------------------------------------------------------------
+// Publishing
+// ---------------------------------------------------------------------------
+
+export const publishApi = {
+  publish: (payload: { clip_id: string; title: string; description: string }) =>
+    request<PublishResult>("/api/publish", jsonInit("POST", payload)),
+  history: () => request<PublishHistoryItem[]>("/api/publish"),
+  html: (publishId: string) => request<{ id: string; html: string }>(`/api/publish/${publishId}/html`),
+};
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+export const settingsApi = {
+  get: () => request<EngineSettings>("/api/settings"),
+  update: (values: Record<string, string>) =>
+    request<EngineSettings>("/api/settings", jsonInit("POST", { values })),
+};
+
+// ---------------------------------------------------------------------------
+// SSE job subscription
+// ---------------------------------------------------------------------------
+
+export function subscribeJob(jobId: string, onEvent: (event: JobEvent) => void): { close: () => void } {
+  let source: EventSource | null = null;
+  let closed = false;
+  let terminalReceived = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelay = 1500;
+  let lastEventId = 0;
+
+  const scheduleReconnect = () => {
+    if (closed || terminalReceived || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 12_000);
+  };
+
+  const connect = () => {
+    if (closed || terminalReceived) return;
+    getBackendBase()
+      .then((base) => {
+        if (closed || terminalReceived) return;
+        const current = connection;
+        source = new EventSource(`${base}/api/jobs/${jobId}/events?after_event_id=${lastEventId}&session=${encodeURIComponent(current?.token ?? "")}`);
+        source.onopen = () => {
+          retryDelay = 1500;
+        };
+        source.onmessage = (message) => {
+          try {
+            const event = JSON.parse(message.data) as JobEvent;
+            const eventId = Number(message.lastEventId || event.event_id || 0);
+            if (eventId > 0 && eventId <= lastEventId) return;
+            onEvent(event);
+            if (Number.isSafeInteger(eventId) && eventId > 0) lastEventId = eventId;
+            if (event.type === "done" || event.type === "error") {
+              terminalReceived = true;
+              closed = true;
+              if (retryTimer) clearTimeout(retryTimer);
+              retryTimer = null;
+              source?.close();
+              source = null;
+            }
+          } catch {
+            /* ignore malformed frames */
+          }
+        };
+        source.onerror = () => {
+          source?.close();
+          source = null;
+          scheduleReconnect();
+        };
+      })
+      .catch(() => {
+        scheduleReconnect();
+      });
+  };
+
+  connect();
+  return {
+    close: () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      source?.close();
+      source = null;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Media URLs (clip streaming + thumbnails)
+// ---------------------------------------------------------------------------
+
+export async function clipStreamUrl(clipId: string): Promise<string> {
+  return mediaUrl(`/api/clips/${encodeURIComponent(clipId)}/stream`);
+}
+
+export async function projectSourceStreamUrl(projectId: string): Promise<string> {
+  return mediaUrl(`/api/projects/${encodeURIComponent(projectId)}/source/stream`);
+}
+
+export async function clipThumbUrl(clipId: string): Promise<string> {
+  return mediaUrl(`/api/clips/${encodeURIComponent(clipId)}/thumb`);
+}
+
+export async function clipDownloadUrl(clipId: string): Promise<string> {
+  return clipStreamUrl(clipId);
+}
+
+export async function jobResultUrl(jobId: string): Promise<string> {
+  return mediaUrl(`/api/jobs/${encodeURIComponent(jobId)}/result/stream`);
+}
+
+async function mediaUrl(path: string): Promise<string> {
+  const base = await getBackendBase();
+  const current = await getBackendConnection();
+  return `${base}${path}?session=${encodeURIComponent(current.token)}`;
+}

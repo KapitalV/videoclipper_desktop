@@ -1,0 +1,25 @@
+{
+  "productName": "ElectroShorts Audit",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ElectroShorts Audit - Not for distribution",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1120,
+        "minHeight": 700,
+        "center": true,
+        "decorations": false,
+        "transparent": false,
+        "resizable": true,
+        "shadow": true,
+        "theme": "Dark"
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "shortDescription": "Audit build - Not for distribution"
+  }
+}

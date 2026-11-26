@@ -1,0 +1,726 @@
+"""Hardware-accelerated FFmpeg render pipeline (Modules 2.1 + 4.5 + 8).
+
+Responsibilities:
+* URL ingestion (YouTube/Twitch) via embedded yt-dlp, including audio-only
+  pre-analysis and padded 720p highlight slices.
+* Media probing through the bundled ffprobe.
+* Encoder capability probing: h264_qsv -> h264_nvenc -> libx264.
+* 9:16 re-framing using face-tracker crop plans, compiled to piecewise-linear
+  ffmpeg crop expressions (no external temp command files).
+* Karaoke ASS burn-in via the `ass` filter (libass), executed with a working
+  directory trick so Windows drive-letter colons never break the filtergraph.
+* Frame-accurate progress reporting by parsing `-progress pipe:1`.
+* 9:16 WebP thumbnail extraction.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import config
+from services.face_tracker import SEAM_PX, build_offset_expression, series_to_pixels
+from utils import ffmpeg_locator
+
+ProgressCb = Optional[Callable[[str, float], None]]
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+_encoder_lock = threading.Lock()
+_encoder_cache: Dict[str, str] = {}
+_YTDLP_INFO_CACHE_TTL_SECONDS = 1500.0
+_info_cache_lock = threading.Lock()
+_info_cache: Dict[Tuple[str, str, str], Tuple[float, Dict]] = {}
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+class _SilentYtDlpLogger:
+    """Avoid invalid windowless console handles masking extractor errors."""
+
+    def debug(self, _message: str) -> None:
+        pass
+
+    def warning(self, _message: str) -> None:
+        pass
+
+    def error(self, _message: str) -> None:
+        pass
+
+
+_YTDLP_LOGGER = _SilentYtDlpLogger()
+
+
+def _youtube_auth_options() -> Dict:
+    """Return in-memory browser-cookie settings without exporting cookies."""
+    browser = config.get_setting("youtube_cookie_browser", "none").strip().lower()
+    if browser not in {"firefox", "chrome", "edge"}:
+        return {}
+    profile = config.get_setting("youtube_cookie_profile", "").strip() or None
+    return {"cookiesfrombrowser": (browser, profile, None, None)}
+
+
+def _yt_dlp_js_runtimes() -> Dict[str, Dict]:
+    if shutil.which("deno"):
+        return {"deno": {}}
+    if shutil.which("node"):
+        return {"node": {}}
+    return {}
+
+
+def _yt_dlp_common_options() -> Dict:
+    options: Dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": _YTDLP_LOGGER,
+        **_youtube_auth_options(),
+    }
+    js_runtimes = _yt_dlp_js_runtimes()
+    if js_runtimes:
+        options["js_runtimes"] = js_runtimes
+    return options
+
+
+def _info_cache_key(url: str) -> Tuple[str, str, str]:
+    browser = config.get_setting("youtube_cookie_browser", "none").strip().lower()
+    profile = config.get_setting("youtube_cookie_profile", "").strip()
+    return (url.strip(), browser, profile)
+
+
+def _get_cached_info(cache_key: Tuple[str, str, str]) -> Optional[Dict]:
+    now = time.monotonic()
+    with _info_cache_lock:
+        entry = _info_cache.get(cache_key)
+        if not entry:
+            return None
+        expires_at, info = entry
+        if now >= expires_at:
+            _info_cache.pop(cache_key, None)
+            return None
+        return copy.deepcopy(info)
+
+
+def _set_cached_info(cache_key: Tuple[str, str, str], info: Dict) -> None:
+    if not isinstance(info, dict):
+        return
+    with _info_cache_lock:
+        if len(_info_cache) > 16:
+            _info_cache.clear()
+        _info_cache[cache_key] = (
+            time.monotonic() + _YTDLP_INFO_CACHE_TTL_SECONDS,
+            copy.deepcopy(info),
+        )
+
+
+def _clear_cached_info(cache_key: Tuple[str, str, str]) -> None:
+    with _info_cache_lock:
+        _info_cache.pop(cache_key, None)
+
+
+def _extract_info_cached(ydl, url: str, *, download: bool) -> Dict:
+    """Reuse an already-extracted yt-dlp info dictionary to skip repeat JS scrapes."""
+    if not hasattr(ydl, "process_ie_result"):
+        return ydl.extract_info(url, download=download)
+    cache_key = _info_cache_key(url)
+    cached = _get_cached_info(cache_key)
+    if cached is not None:
+        try:
+            return ydl.process_ie_result(cached, download=download)
+        except Exception:
+            _clear_cached_info(cache_key)
+    info = ydl.extract_info(url, download=download)
+    if isinstance(info, dict):
+        _set_cached_info(cache_key, info)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# URL ingestion (yt-dlp)
+# ---------------------------------------------------------------------------
+
+
+def download_url(
+    url: str,
+    dest_dir: Path,
+    progress_cb: ProgressCb = None,
+    max_height: int = 1080,
+) -> str:
+    """Download a complete YouTube/Twitch video with a height cap."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RenderError("yt-dlp is not available in this build.") from exc
+
+    def hook(payload):
+        if payload.get("status") == "downloading":
+            total = payload.get("total_bytes") or payload.get("total_bytes_estimate") or 0
+            done = payload.get("downloaded_bytes") or 0
+            if progress_cb and total:
+                progress_cb("Downloading video", 0.02 + 0.23 * done / total)
+        elif payload.get("status") == "finished" and progress_cb:
+            progress_cb("Download finished", 0.25)
+
+    options = {
+        **_yt_dlp_common_options(),
+        "format": (
+            f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/"
+            f"b[height<={max_height}][ext=mp4]/bv*[height<={max_height}]+ba/b"
+        ),
+        "outtmpl": str(dest_dir / "source.%(ext)s"),
+        # yt-dlp cannot discover our target-triple-named bundled executable
+        # (ffmpeg-x86_64-pc-windows-msvc.exe) through PATH.  Giving it the
+        # exact path also lets yt-dlp derive the matching ffprobe path.
+        "ffmpeg_location": ffmpeg_locator.ffmpeg(),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
+        "progress_hooks": [hook],
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = _extract_info_cached(ydl, url, download=True)
+            filename = ydl.prepare_filename(info)
+            path = Path(filename).with_suffix(".mp4")
+            if path.exists():
+                return str(path)
+            found = list(dest_dir.glob("source.*"))
+            if found:
+                return str(found[0])
+            raise RenderError("yt-dlp reported success but no media file was produced.")
+    except RenderError:
+        raise
+    except Exception as exc:
+        raise RenderError(f"URL ingestion failed: {exc}") from exc
+
+
+def probe_url(url: str) -> Dict:
+    """Read source metadata without downloading the complete video."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RenderError("yt-dlp is not available in this build.") from exc
+
+    options = {
+        **_yt_dlp_common_options(),
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = _extract_info_cached(ydl, url, download=False)
+    except Exception as exc:
+        raise RenderError(f"Could not inspect URL source: {exc}") from exc
+
+    duration = float(info.get("duration") or 0.0)
+    if duration <= 0:
+        raise RenderError("URL source has no usable duration metadata.")
+    return {
+        "width": int(info.get("width") or 1280),
+        "height": int(info.get("height") or 720),
+        "fps": round(float(info.get("fps") or 30.0), 3),
+        "duration": duration,
+        "title": str(info.get("title") or ""),
+    }
+
+
+def download_audio_for_transcription(
+    url: str,
+    dest_dir: Path,
+    progress_cb: ProgressCb = None,
+) -> str:
+    """Download only the source audio for fast-cloud transcription."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RenderError("yt-dlp is not available in this build.") from exc
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    def hook(payload):
+        if not progress_cb:
+            return
+        if payload.get("status") == "downloading":
+            total = payload.get("total_bytes") or payload.get("total_bytes_estimate") or 0
+            done = payload.get("downloaded_bytes") or 0
+            if total:
+                progress_cb("Downloading transcription audio", min(0.95, done / total))
+        elif payload.get("status") == "finished":
+            progress_cb("Transcription audio downloaded", 1.0)
+
+    options = {
+        **_yt_dlp_common_options(),
+        "format": "ba[abr<=64]/ba[abr<=128]/ba/b",
+        "outtmpl": str(dest_dir / "source-audio.%(ext)s"),
+        "ffmpeg_location": ffmpeg_locator.ffmpeg(),
+        "noplaylist": True,
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
+        "progress_hooks": [hook],
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = _extract_info_cached(ydl, url, download=True)
+            filename = Path(ydl.prepare_filename(info))
+        if filename.is_file():
+            return str(filename)
+        found = sorted(dest_dir.glob("source-audio.*"))
+        if found:
+            return str(found[0])
+        raise RenderError("yt-dlp reported success but no transcription audio was produced.")
+    except RenderError:
+        raise
+    except Exception as exc:
+        raise RenderError(f"Audio-only URL ingestion failed: {exc}") from exc
+
+
+def download_clip_section(
+    youtube_url: str,
+    start_sec: float,
+    end_sec: float,
+    output_path: Path,
+    ffmpeg_path: str,
+    progress_cb: ProgressCb = None,
+) -> Tuple[str, float, float]:
+    """Download one 720p range with three seconds of context on each side.
+
+    Returns ``(path, padded_start, padded_end)`` so the pipeline can translate
+    source-absolute highlight/subtitle times into slice-relative times.
+    """
+    try:
+        import yt_dlp
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        from yt_dlp.utils import download_range_func
+    except ImportError as exc:
+        raise RenderError("yt-dlp is not available in this build.") from exc
+
+    start = max(0.0, float(start_sec) - 3.0)
+    end = max(start + 0.5, float(end_sec) + 3.0)
+    output_path = Path(output_path).with_suffix(".mp4")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if progress_cb:
+        progress_cb(f"Downloading 720p section {start:.1f}s-{end:.1f}s", 0.0)
+
+    def hook(payload):
+        if not progress_cb:
+            return
+        if payload.get("status") == "downloading":
+            total = payload.get("total_bytes") or payload.get("total_bytes_estimate") or 0
+            done = payload.get("downloaded_bytes") or 0
+            if total:
+                progress_cb("Downloading 720p highlight section", min(0.95, done / total))
+        elif payload.get("status") == "finished":
+            progress_cb("Highlight section downloaded", 1.0)
+
+    options = {
+        **_yt_dlp_common_options(),
+        "format": (
+            "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
+            "bv*[height<=720]+ba/b[height<=720]/b"
+        ),
+        "outtmpl": str(output_path.with_suffix(".%(ext)s")),
+        "ffmpeg_location": ffmpeg_path,
+        "merge_output_format": "mp4",
+        "download_ranges": download_range_func([], [(start, end)]),
+        # The final renderer trims the padded local slice precisely; avoiding
+        # force_keyframes_at_cuts prevents a redundant full slice re-encode.
+        "force_keyframes_at_cuts": False,
+        "noplaylist": True,
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
+        "progress_hooks": [hook],
+    }
+    # yt-dlp's partial-download availability probe currently constructs an
+    # FFmpegPostProcessor without the YoutubeDL instance, so its ordinary
+    # ffmpeg_location option is not visible there. Bind the bundled, Tauri-
+    # suffixed executable for this context as well as supplying the option.
+    ffmpeg_token = FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_path)
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = _extract_info_cached(ydl, youtube_url, download=True)
+            prepared = Path(ydl.prepare_filename(info))
+        candidates = [
+            output_path,
+            prepared.with_suffix(".mp4"),
+            prepared,
+            *sorted(output_path.parent.glob(f"{output_path.stem}.*")),
+        ]
+        resolved = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if resolved is None:
+            raise RenderError("yt-dlp reported success but no highlight section was produced.")
+        if progress_cb:
+            progress_cb("Highlight section ready", 1.0)
+        return str(resolved), start, end
+    except RenderError:
+        raise
+    except Exception as exc:
+        raise RenderError(f"Targeted section download failed: {exc}") from exc
+    finally:
+        FFmpegPostProcessor._ffmpeg_location.reset(ffmpeg_token)
+
+
+def is_url(source: str) -> bool:
+    return bool(re.match(r"^https?://", (source or "").strip(), re.IGNORECASE))
+
+
+# ---------------------------------------------------------------------------
+# Probing & encoders
+# ---------------------------------------------------------------------------
+
+
+def probe_video(path: str) -> Dict:
+    command = [
+        ffmpeg_locator.ffprobe(),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,duration:format=duration,size",
+        "-of", "json",
+        path,
+    ]
+    completed = subprocess.run(
+        command, capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW
+    )
+    if completed.returncode != 0:
+        raise RenderError(f"ffprobe failed on {path}: {completed.stderr.strip()[:300]}")
+    data = json.loads(completed.stdout or "{}")
+    streams = data.get("streams") or []
+    if not streams:
+        raise RenderError("No video stream found in the source media.")
+    stream = streams[0]
+    try:
+        num, den = (stream.get("r_frame_rate") or "30/1").split("/")
+        fps = float(num) / max(1.0, float(den))
+    except (ValueError, ZeroDivisionError):
+        fps = 30.0
+    duration = float(data.get("format", {}).get("duration") or stream.get("duration") or 0.0)
+    return {
+        "width": int(stream.get("width", 1920)),
+        "height": int(stream.get("height", 1080)),
+        "fps": round(fps, 3),
+        "duration": duration,
+        "size": int(data.get("format", {}).get("size") or 0),
+    }
+
+
+def _encoder_supported(encoder: str) -> bool:
+    """Dry-run one frame through the encoder to confirm hardware support."""
+    command = [
+        ffmpeg_locator.ffmpeg(),
+        "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "nullsrc=s=128x128:d=0.1",
+        "-frames:v", "1",
+        "-c:v", encoder,
+        "-f", "null", os.devnull,
+    ]
+    completed = subprocess.run(
+        command, capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW
+    )
+    return completed.returncode == 0
+
+
+def resolve_encoder(preferred: Optional[str] = None) -> str:
+    """Return the best available H.264 encoder (cached process-wide)."""
+    with _encoder_lock:
+        choice = (preferred or config.get_setting("hw_encoder", "auto") or "auto").lower()
+        if choice in _encoder_cache:
+            return _encoder_cache[choice]
+        if choice == "h264_nvenc":
+            resolved = "h264_nvenc" if _encoder_supported("h264_nvenc") else "libx264"
+        elif choice == "h264_qsv":
+            resolved = "h264_qsv" if _encoder_supported("h264_qsv") else "libx264"
+        elif choice in ("libx264", "cpu"):
+            resolved = "libx264"
+        else:  # auto: target Windows hardware is Intel UHD, so test QSV first.
+            if _encoder_supported("h264_qsv"):
+                resolved = "h264_qsv"
+            elif _encoder_supported("h264_nvenc"):
+                resolved = "h264_nvenc"
+            else:
+                resolved = "libx264"
+        _encoder_cache[choice] = resolved
+        return resolved
+
+
+def encoder_args(encoder: str) -> List[str]:
+    if encoder == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"]
+    if encoder == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "25"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
+
+
+# ---------------------------------------------------------------------------
+# Filtergraph construction
+# ---------------------------------------------------------------------------
+
+
+def _solo_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, int]]:
+    """Crop, scale to the requested canvas, set SAR, and burn subtitles."""
+    source_w = plan["source"]["w"]
+    source_h = plan["source"]["h"]
+    crop_w = plan["crop"]["w"]
+    crop_h = plan["crop"]["h"]
+    axis = plan["crop"].get("axis", "x")
+    max_offset = max(0.0, (source_w if axis == "x" else source_h) - (crop_w if axis == "x" else crop_h))
+    series = series_to_pixels(plan["solo"]["series"], source_w if axis == "x" else source_h,
+                              crop_w if axis == "x" else crop_h)
+    expr = build_offset_expression(series, max_offset)
+    if axis == "x":
+        crop = f"crop={crop_w:.0f}:{crop_h:.0f}:{expr}:0"
+    else:
+        crop = f"crop={crop_w:.0f}:{crop_h:.0f}:0:{expr}"
+    out_size = config_render_size(plan)
+    chain = [
+        crop,
+        f"scale={out_size[0]}:{out_size[1]}:flags=bilinear",
+        "setsar=1",
+        f"ass={ass_filename}",
+    ]
+    return chain, out_size
+
+
+def config_render_size(plan: Optional[Dict] = None) -> Tuple[int, int]:
+    """Return a safe even-sized output canvas from a crop plan."""
+    output = (plan or {}).get("output", {})
+    try:
+        width = int(output.get("width", 1080))
+        height = int(output.get("height", 1920))
+    except (TypeError, ValueError):
+        return 1080, 1920
+    width = min(3840, max(320, width))
+    height = min(3840, max(320, height))
+    return width - (width % 2), height - (height % 2)
+
+
+def _split_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, int]]:
+    """Two speakers stacked vertically with a 120 px seam reserved for subtitles.
+
+    [0:v]split=2[a][b];
+    [a]crop=AW:AH:xA(t):0,scale=1080:900[ta];
+    [b]crop=BW:BH:xB(t):0,scale=1080:900[tb];
+    [ta]pad=1080:1920:0:0:black[top];
+    [top][tb]overlay=0:1020[stacked];
+    [stacked]setsar=1,ass=karaoke.ass
+    """
+    source_w = plan["source"]["w"]
+    source_h = plan["source"]["h"]
+    crop_w = plan["crop"]["w"]
+    crop_h = plan["crop"]["h"]
+    axis = plan["crop"].get("axis", "x")
+    out_w, out_h = config_render_size(plan)
+    seam_px = min(SEAM_PX, max(2, int(out_h * 0.0625)))
+    half_h = (out_h - seam_px) // 2
+    seam_y = half_h + seam_px
+
+    def crop_for(series_key: str) -> str:
+        source_size = source_w if axis == "x" else source_h
+        crop_size = crop_w if axis == "x" else crop_h
+        max_offset = max(0.0, source_size - crop_size)
+        series = series_to_pixels(plan["split"][series_key], source_size, crop_size)
+        expr = build_offset_expression(series, max_offset)
+        if axis == "x":
+            return f"crop={crop_w:.0f}:{crop_h:.0f}:{expr}:0"
+        return f"crop={crop_w:.0f}:{crop_h:.0f}:0:{expr}"
+
+    return [
+        "[0:v]split=2[a][b];",
+        f"[a]{crop_for('a')},scale={out_w}:{half_h}:flags=bilinear[ta];",
+        f"[b]{crop_for('b')},scale={out_w}:{half_h}:flags=bilinear[tb];",
+        f"[ta]pad={out_w}:{out_h}:0:0:black[top];",
+        f"[top][tb]overlay=0:{seam_y}[stacked];",
+        f"[stacked]setsar=1,ass={ass_filename}",
+    ], (out_w, out_h)
+
+
+def build_filter_complex(plan: Dict, ass_filename: str) -> Tuple[str, Tuple[int, int]]:
+    """Dispatch to solo/split filtergraph and join into one string."""
+    if plan.get("layout") == "split":
+        split = plan.get("split")
+        if not isinstance(split, dict) or not split.get("a") or not split.get("b"):
+            raise RenderError("Invalid split crop plan: tracked speaker series are missing.")
+        parts, size = _split_filter(plan, ass_filename)
+        return "".join(parts), size
+    else:
+        solo = plan.get("solo")
+        if not isinstance(solo, dict) or not solo.get("series"):
+            raise RenderError("Invalid solo crop plan: primary face tracking series is missing.")
+        parts, size = _solo_filter(plan, ass_filename)
+        return ",".join(parts), size
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def render_clip(
+    video_path: str,
+    output_path: Path,
+    crop_plan: Dict,
+    ass_path: Path,
+    clip_start: float,
+    clip_duration: float,
+    progress_cb: ProgressCb = None,
+    encoder: Optional[str] = None,
+) -> Path:
+    """Render one clip to the crop plan's requested output dimensions.
+
+    Input seeking (`-ss` before `-i`) resets timestamps to 0, which is exactly
+    what the clip-relative crop expressions and karaoke ASS timings expect.
+    The ffmpeg process runs with cwd=ass_path.parent so the `ass` filter can
+    reference the subtitle file by bare filename (avoids Windows `C\\:` escaping).
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    chosen_encoder = resolve_encoder(encoder)
+    filter_complex, (out_w, out_h) = build_filter_complex(crop_plan, ass_path.name)
+    start = max(0.0, float(clip_start))
+    duration = max(0.5, float(clip_duration))
+
+    command = [
+        ffmpeg_locator.ffmpeg(),
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{start:.3f}",
+        "-t", f"{duration:.3f}",
+        "-i", str(video_path),
+        "-filter_complex", filter_complex,
+        *encoder_args(chosen_encoder),
+        "-t", f"{duration:.3f}",
+        "-r", "30",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        str(output_path),
+    ]
+
+    if progress_cb:
+        progress_cb(f"Rendering with {chosen_encoder}", 0.0)
+
+    process = subprocess.Popen(
+        command,
+        cwd=str(ass_path.parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    stderr_lines: List[str] = []
+
+    def _drain_stderr() -> None:
+        try:
+            if process.stderr:
+                for err_line in process.stderr:
+                    stderr_lines.append(err_line)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    try:
+        if process.stdout:
+            for line in process.stdout:
+                line = line.strip()
+                if line.startswith("out_time_ms=") or line.startswith("out_time_us="):
+                    try:
+                        micros = int(line.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    # ffmpeg -progress reports microseconds despite the _ms suffix.
+                    fraction = min(1.0, max(0.0, (micros / 1_000_000) / duration))
+                    if progress_cb:
+                        progress_cb(f"Rendering with {chosen_encoder}", fraction)
+        returncode = process.wait(timeout=180)
+        stderr_thread.join(timeout=2.0)
+        stderr_text = "".join(stderr_lines)
+    except subprocess.TimeoutExpired as exc:
+        process.kill()
+        raise RenderError("ffmpeg timed out during render.") from exc
+    finally:
+        if process.stdout:
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+        if process.stderr:
+            try:
+                process.stderr.close()
+            except Exception:
+                pass
+
+    if returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        if output_path.exists() and output_path.stat().st_size == 0:
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+        raise RenderError(f"ffmpeg render failed (code {returncode}): {(stderr_text or '').strip()[:600]}")
+    if progress_cb:
+        progress_cb(f"Rendering with {chosen_encoder}", 1.0)
+    return output_path
+
+
+def extract_thumbnail(
+    video_path: str,
+    out_path: Path,
+    at_seconds: float = 1.0,
+    output_size: Tuple[int, int] = (1080, 1920),
+) -> Path:
+    """Create a format-aware WebP poster frame for clip cards and history."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_w, out_h = output_size
+    thumb_w = min(640, max(240, int(out_w / max(1, out_h) * 640)))
+    thumb_h = min(640, max(240, int(out_h / max(1, out_w) * 640)))
+    if out_h >= out_w:
+        thumb_h = 640
+        thumb_w = max(240, int(640 * out_w / max(1, out_h)))
+    else:
+        thumb_w = 640
+        thumb_h = max(240, int(640 * out_h / max(1, out_w)))
+    thumb_w -= thumb_w % 2
+    thumb_h -= thumb_h % 2
+    command = [
+        ffmpeg_locator.ffmpeg(),
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{max(0.0, at_seconds):.3f}",
+        "-i", video_path,
+        "-frames:v", "1",
+        "-vf", f"scale={thumb_w}:{thumb_h}:force_original_aspect_ratio=increase,crop={thumb_w}:{thumb_h}",
+        out_path,
+    ]
+    completed = subprocess.run(
+        command, capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW
+    )
+    if completed.returncode != 0 or not out_path.exists():
+        raise RenderError(f"Thumbnail extraction failed: {completed.stderr.strip()[:300]}")
+    return out_path
+
+
+def extract_audio_full(video_path: str, out_path: Path, sample_rate: int = 48000) -> Path:
+    """Stereo master audio used as the ducked background bed in dubbing."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg_locator.ffmpeg(),
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-i", video_path,
+        "-vn",
+        "-ac", "2", "-ar", str(sample_rate),
+        "-c:a", "pcm_s16le",
+        out_path,
+    ]
+    completed = subprocess.run(
+        command, capture_output=True, text=True, timeout=600, creationflags=CREATE_NO_WINDOW
+    )
+    if completed.returncode != 0 or not out_path.exists():
+        raise RenderError(f"Audio extraction failed: {completed.stderr.strip()[:300]}")
+    return out_path
