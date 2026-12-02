@@ -11,6 +11,7 @@ const MSI_MIGRATION_MESSAGE = "Automatic updates require an MSI installation. Fo
 /** The native layer owns trust, download verification and installer launch. */
 export default function UpdateNotice() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
@@ -18,9 +19,18 @@ export default function UpdateNotice() {
   const jobsRunning = useAppStore((state) => Object.values(state.activeJobs).some((job) => !job.done));
 
   const check = async () => {
+    if (checking) return;
+    setChecking(true);
     setError("");
     try { setStatus(await invoke<UpdateStatus>("check_update")); }
-    catch { setError("Could not check for updates. You can continue using this version."); }
+    catch (failure) {
+      const detail = typeof failure === "string" && failure.trim()
+        ? failure.trim()
+        : "Could not check for updates. You can continue using this version.";
+      setError(detail);
+    } finally {
+      setChecking(false);
+    }
   };
   useEffect(() => { if (isTauri()) void check(); }, []);
 
@@ -66,7 +76,7 @@ export default function UpdateNotice() {
       <span className="flex-1">{installing ? progressText : error || (status?.migration_required ? MSI_MIGRATION_MESSAGE : `Update ${status?.version} available`)}
         {jobsRunning && !installing && !status?.migration_required ? " Finish processing before installing." : ""}</span>
       {!status?.migration_required && (status?.available ? <button className="rounded bg-emerald-600 px-3 py-1 disabled:opacity-40" disabled={installing || jobsRunning} onClick={() => void install()}>Update Now</button>
-        : <button onClick={() => void check()}>Retry</button>)}
+        : <button className="disabled:opacity-40" disabled={checking} onClick={() => void check()}>{checking ? "Checking..." : "Retry"}</button>)}
       {!installing && <button onClick={() => setDismissed(true)}>Later</button>}
     </div>
   );

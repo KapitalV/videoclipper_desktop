@@ -9,6 +9,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const MAX_UPDATE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const UPDATE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_CHECK_ATTEMPTS: usize = 2;
+const UPDATE_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MSI_MIGRATION_MESSAGE: &str = "Automatic updates require an MSI installation. Follow the manual MSI migration instructions from your official release provider. Keep your saved activation data in your user data folder. You can continue using this version.";
 
 fn require_msi_update_bundle(
@@ -130,13 +135,140 @@ fn require_https(url: &reqwest::Url) -> Result<(), String> {
 }
 
 fn secure_client(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 || require_https(attempt.url()).is_err() {
-            attempt.error("Unsafe update redirect")
-        } else {
-            attempt.follow()
+    // A bounded connect_timeout prevents hyper-util from waiting for the full OS
+    // ~21s TCP SYN timeout on a stalled CDN or NAT64 IP before failing over.
+    builder
+        .connect_timeout(UPDATE_CONNECT_TIMEOUT)
+        .read_timeout(UPDATE_READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || require_https(attempt.url()).is_err() {
+                attempt.error("Unsafe update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckErrorInfo {
+    category: &'static str,
+    retryable: bool,
+    user_message: &'static str,
+}
+
+fn classify_reqwest_error(error: &reqwest::Error) -> CheckErrorInfo {
+    if error.is_timeout() {
+        CheckErrorInfo {
+            category: "timeout",
+            retryable: true,
+            user_message:
+                "Update check timed out. You can continue using this version and retry later.",
         }
-    }))
+    } else if error.is_connect() {
+        CheckErrorInfo {
+            category: "connect",
+            retryable: true,
+            user_message:
+                "Could not reach the update server. Check your internet connection and retry.",
+        }
+    } else if error.is_redirect() {
+        CheckErrorInfo {
+            category: "redirect",
+            retryable: false,
+            user_message: "Update request was blocked by an unsafe or invalid redirect.",
+        }
+    } else {
+        CheckErrorInfo {
+            category: "network",
+            retryable: true,
+            user_message:
+                "Could not contact the update server. You can continue using this version and retry later.",
+        }
+    }
+}
+
+fn classify_check_error(error: &tauri_plugin_updater::Error) -> CheckErrorInfo {
+    match error {
+        tauri_plugin_updater::Error::Reqwest(req) => classify_reqwest_error(req),
+        tauri_plugin_updater::Error::Network(_)
+        | tauri_plugin_updater::Error::Io(_)
+        | tauri_plugin_updater::Error::ReleaseNotFound => CheckErrorInfo {
+            category: "release_unavailable",
+            retryable: true,
+            user_message:
+                "Could not reach the update release metadata. You can continue using this version and retry later.",
+        },
+        tauri_plugin_updater::Error::Serialization(_)
+        | tauri_plugin_updater::Error::Semver(_)
+        | tauri_plugin_updater::Error::UrlParse(_) => CheckErrorInfo {
+            category: "invalid_manifest",
+            retryable: false,
+            user_message:
+                "Update metadata could not be read. You can continue using this version.",
+        },
+        tauri_plugin_updater::Error::TargetNotFound(_)
+        | tauri_plugin_updater::Error::TargetsNotFound(_)
+        | tauri_plugin_updater::Error::UnsupportedArch
+        | tauri_plugin_updater::Error::UnsupportedOs => CheckErrorInfo {
+            category: "unsupported_platform",
+            retryable: false,
+            user_message: "No compatible Windows installer was found for this update.",
+        },
+        tauri_plugin_updater::Error::Minisign(_)
+        | tauri_plugin_updater::Error::Base64(_)
+        | tauri_plugin_updater::Error::SignatureUtf8(_)
+        | tauri_plugin_updater::Error::SignedVersionMismatch { .. }
+        | tauri_plugin_updater::Error::InsecureTransportProtocol => CheckErrorInfo {
+            category: "verification_or_transport",
+            retryable: false,
+            user_message:
+                "Update security validation failed. You can continue using this version.",
+        },
+        _ => CheckErrorInfo {
+            category: "other",
+            retryable: false,
+            user_message:
+                "Could not check for updates. The current installation is available; retry when online.",
+        },
+    }
+}
+
+async fn retry_check<T, E, F, Fut, C>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut attempt_fn: F,
+    classify: C,
+) -> Result<T, CheckErrorInfo>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    C: Fn(&E) -> CheckErrorInfo,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match attempt_fn().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let info = classify(&error);
+                if attempt < attempts && info.retryable {
+                    log::info!(
+                        "UPDATE_CHECK_RETRY attempt={} category={}",
+                        attempt + 1,
+                        info.category
+                    );
+                    if !retry_delay.is_zero() {
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            std::thread::sleep(retry_delay);
+                        })
+                        .await;
+                    }
+                    continue;
+                }
+                return Err(info);
+            }
+        }
+    }
+    unreachable!()
 }
 
 pub fn record_previous_install(app: &AppHandle) {
@@ -200,7 +332,7 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, String> {
         .pubkey(public_key)
         .endpoints(vec![endpoint])
         .map_err(|_| "Invalid update endpoint")?
-        .timeout(Duration::from_secs(20))
+        .timeout(UPDATE_CHECK_TIMEOUT)
         .configure_client(secure_client)
         .restart_after_install(true)
         .on_before_exit(move || {
@@ -210,10 +342,16 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, String> {
     let updater = builder
         .build()
         .map_err(|_| "Update service configuration is invalid")?;
-    let update = updater.check().await.map_err(|_| {
-        log::warn!("UPDATE_FAILED reason=check_failed");
-        "Could not check for updates. The current installation is available; retry when online."
-            .to_string()
+    let update = retry_check(
+        UPDATE_CHECK_ATTEMPTS,
+        UPDATE_RETRY_DELAY,
+        || updater.check(),
+        classify_check_error,
+    )
+    .await
+    .map_err(|info| {
+        log::warn!("UPDATE_FAILED reason=check_failed category={}", info.category);
+        info.user_message.to_string()
     })?;
     if let Some(ref update) = update {
         require_https(&update.download_url)?;
@@ -291,10 +429,19 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     let result = async {
         // Check staging and installation drives before stopping any work. The
         // extra 2 GiB covers onedir extraction and retained installation files.
-        let client = secure_client(reqwest::Client::builder()).timeout(Duration::from_secs(20))
+        let client = secure_client(reqwest::Client::builder()).timeout(UPDATE_CHECK_TIMEOUT)
             .build().map_err(|_| "Could not initialize secure download")?;
-        let response = client.head(update.download_url.clone()).send().await
-            .map_err(|_| "Could not check update download size; retry later")?;
+        let response = retry_check(
+            UPDATE_CHECK_ATTEMPTS,
+            UPDATE_RETRY_DELAY,
+            || client.head(update.download_url.clone()).send(),
+            classify_reqwest_error,
+        )
+        .await
+        .map_err(|info| {
+            log::warn!("UPDATE_FAILED reason=head_failed category={}", info.category);
+            "Could not check update download size; retry later".to_string()
+        })?;
         if !response.status().is_success() { return Err("Update server rejected the download".to_string()); }
         let size = download_size(response.headers())?;
         let required = size.saturating_mul(2).saturating_add(2 * 1024 * 1024 * 1024);
@@ -420,41 +567,59 @@ mod tests {
         .is_ok());
     }
 
-    #[test]
-    fn head_response_uses_header_size_despite_its_empty_body() {
+    fn spawn_head_server(
+        expected_prefix: &'static [u8],
+        content_length: u64,
+        drop_first: bool,
+    ) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener};
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
-        let server = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let (mut socket, _) = loop {
-                match listener.accept() {
-                    Ok(socket) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < deadline);
-                        std::thread::sleep(Duration::from_millis(10));
+            let total_attempts = if drop_first { 2 } else { 1 };
+            for attempt in 0..total_attempts {
+                let (mut socket, _) = loop {
+                    match listener.accept() {
+                        Ok(socket) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("test HEAD listener failed: {error}"),
                     }
-                    Err(error) => panic!("test HEAD listener failed: {error}"),
+                };
+                if drop_first && attempt == 0 {
+                    // Close the first connection before writing headers to force a retryable drop.
+                    drop(socket);
+                    continue;
                 }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut byte = [0u8; 1];
-            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
-                socket.read_exact(&mut byte).unwrap();
-                request.extend_from_slice(&byte);
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    socket.read_exact(&mut byte).unwrap();
+                    request.extend_from_slice(&byte);
+                }
+                assert!(request.starts_with(expected_prefix));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).unwrap();
             }
-            assert!(request.starts_with(b"HEAD /setup.exe HTTP/1.1"));
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n")
-                .unwrap();
         });
+        (port, handle)
+    }
+
+    #[test]
+    fn head_response_uses_header_size_despite_its_empty_body() {
+        let (port, server) = spawn_head_server(b"HEAD /setup.exe HTTP/1.1", 2048, false);
         crate::ensure_tls();
         tauri::async_runtime::block_on(async {
             let response = reqwest::Client::builder()
@@ -551,5 +716,138 @@ mod tests {
             ));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn trusted_config_loads_https_endpoint_and_public_key() {
+        let (endpoint, public_key) = trusted_config().unwrap();
+        assert_eq!(endpoint.scheme(), "https");
+        assert!(endpoint.host_str().is_some());
+        assert!(!public_key.trim().is_empty());
+    }
+
+    #[test]
+    fn classify_check_error_maps_variants_to_safe_categories() {
+        let ser_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let cases = [
+            (
+                tauri_plugin_updater::Error::ReleaseNotFound,
+                "release_unavailable",
+                true,
+            ),
+            (
+                tauri_plugin_updater::Error::Serialization(ser_err),
+                "invalid_manifest",
+                false,
+            ),
+            (
+                tauri_plugin_updater::Error::TargetNotFound("windows-x86_64-msi".to_string()),
+                "unsupported_platform",
+                false,
+            ),
+            (
+                tauri_plugin_updater::Error::InsecureTransportProtocol,
+                "verification_or_transport",
+                false,
+            ),
+        ];
+        for (err, expected_category, expected_retryable) in cases {
+            let info = classify_check_error(&err);
+            assert_eq!(info.category, expected_category);
+            assert_eq!(info.retryable, expected_retryable);
+            assert!(!info.user_message.contains("http"));
+        }
+    }
+
+    #[test]
+    fn retry_check_retries_transient_errors_and_skips_fatal() {
+        use std::sync::atomic::AtomicUsize;
+
+        let retry_info = CheckErrorInfo {
+            category: "timeout",
+            retryable: true,
+            user_message: "timed out",
+        };
+        let fatal_info = CheckErrorInfo {
+            category: "invalid_manifest",
+            retryable: false,
+            user_message: "bad manifest",
+        };
+        tauri::async_runtime::block_on(async {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let c1 = calls.clone();
+            let recovered = retry_check(
+                2,
+                Duration::ZERO,
+                || {
+                    let n = c1.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            Err(retry_info)
+                        } else {
+                            Ok("ok")
+                        }
+                    }
+                },
+                |e| *e,
+            )
+            .await;
+            assert_eq!(recovered, Ok("ok"));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            calls.store(0, Ordering::SeqCst);
+            let c2 = calls.clone();
+            let fatal = retry_check(
+                2,
+                Duration::ZERO,
+                || {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    async move { Err::<(), _>(fatal_info) }
+                },
+                |e| *e,
+            )
+            .await;
+            assert_eq!(fatal, Err(fatal_info));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            calls.store(0, Ordering::SeqCst);
+            let c3 = calls.clone();
+            let exhausted = retry_check(
+                2,
+                Duration::ZERO,
+                || {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                    async move { Err::<(), _>(retry_info) }
+                },
+                |e| *e,
+            )
+            .await;
+            assert_eq!(exhausted, Err(retry_info));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn secure_client_head_recovers_after_transient_drop() {
+        let (port, server) = spawn_head_server(b"HEAD /update.msi HTTP/1.1", 4096, true);
+        crate::ensure_tls();
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/update.msi")).unwrap();
+        tauri::async_runtime::block_on(async {
+            let client = secure_client(reqwest::Client::builder())
+                .no_proxy()
+                .timeout(UPDATE_CHECK_TIMEOUT)
+                .build()
+                .unwrap();
+            let response = retry_check(
+                UPDATE_CHECK_ATTEMPTS,
+                Duration::from_millis(10),
+                || client.head(url.clone()).send(),
+                classify_reqwest_error,
+            )
+            .await
+            .unwrap();
+            assert_eq!(download_size(response.headers()).unwrap(), 4096);
+        });
+        server.join().unwrap();
     }
 }
