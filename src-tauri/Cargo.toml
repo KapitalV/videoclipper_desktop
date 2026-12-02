@@ -1,6 +1,6 @@
 [package]
 name = "electroshorts"
-version = "1.0.0"
+version = "1.0.1"
 description = "ElectroShorts - AI Shorts Studio for Windows"
 authors = ["ElectroShorts"]
 license = "proprietary"
