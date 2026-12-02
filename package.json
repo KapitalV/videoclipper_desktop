@@ -1,7 +1,7 @@
 {
   "name": "electroshorts",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "ElectroShorts - AI Shorts Studio for Windows (Tauri v2 + React + Python sidecar)",
   "scripts": {
     "dev": "tauri dev",

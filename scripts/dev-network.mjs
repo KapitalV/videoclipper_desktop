@@ -120,7 +120,8 @@ export async function main() {
     console.log("Development stop requested. The owning launcher will stop its child process trees.");
     return;
   }
-  const python = path.join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const defaultPython = path.join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const python = (process.env.ELECTRO_PYTHON || "").trim() || defaultPython;
   const vite = path.join(root, "frontend", "node_modules", "vite", "bin", "vite.js");
   if (!existsSync(python) || !existsSync(vite)) {
     throw new Error("Install the project .venv dependencies and frontend npm dependencies first. See README.md.");

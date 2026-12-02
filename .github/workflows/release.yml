@@ -209,6 +209,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          $staleMsiDir = Join-Path $PWD 'build/cargo/x86_64-pc-windows-msvc/release/bundle/msi'
+          if (Test-Path -LiteralPath $staleMsiDir) {
+            Remove-Item -LiteralPath $staleMsiDir -Recurse -Force
+          }
           $conf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
           $hasAuth = [bool]($conf.bundle.windows.certificateThumbprint -or $conf.bundle.windows.signCommand)
           if ($hasAuth) {
@@ -216,6 +220,7 @@ jobs:
           } else {
             powershell -NoProfile -File scripts/build-desktop.ps1 -AllowUnsignedAuthenticode
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -225,6 +230,6 @@ jobs:
           make_latest: true
           generate_release_notes: true
           files: |
-            build/cargo/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-            build/cargo/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
+            build/cargo/x86_64-pc-windows-msvc/release/bundle/msi/*_${{ steps.version.outputs.version }}_x64_*.msi
+            build/cargo/x86_64-pc-windows-msvc/release/bundle/msi/*_${{ steps.version.outputs.version }}_x64_*.msi.sig
             build/cargo/x86_64-pc-windows-msvc/release/bundle/msi/latest.json
