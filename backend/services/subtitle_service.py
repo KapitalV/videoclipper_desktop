@@ -208,13 +208,16 @@ def clip_words(transcript_words: List[Dict[str, Any]], start: float, end: float)
         word for word in transcript_words
         if float(word["end"]) > start - 0.05 and float(word["start"]) < end + 0.05
     ]
+    clip_len = max(0.05, float(end) - float(start))
     rebased = []
     for word in selected:
+        rel_start = min(clip_len - 0.05, max(0.0, float(word["start"]) - start))
+        rel_end = min(clip_len, max(rel_start + 0.05, float(word["end"]) - start))
         rebased.append(
             {
                 "word": word["word"],
-                "start": round(max(0.0, float(word["start"]) - start), 3),
-                "end": round(min(end - start, max(0.05, float(word["end"]) - start)), 3),
+                "start": round(rel_start, 3),
+                "end": round(rel_end, 3),
                 "probability": word.get("probability", 1.0),
             }
         )

@@ -16,7 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
 import app as engine_app
 import config
 from database import Clip, Project
-from services import assemblyai_service, face_tracker, groq_whisper_service, highlight_service, transcription_service, video_renderer
+from services import assemblyai_service, face_tracker, groq_whisper_service, highlight_service, subtitle_service, transcription_service, video_renderer
 
 
 class ParallelAndFreeCloudTests(unittest.TestCase):
@@ -348,6 +348,134 @@ class ParallelAndFreeCloudTests(unittest.TestCase):
         self.assertEqual(transcribe_done["transcription_provider"], "Assembly AI")
         self.assertEqual(transcribe_done["message"], "Transcription through Assembly AI · 1 words, language=en")
         self.assertNotIn("API", transcribe_done["message"])
+
+    def test_ytdlp_info_cache_ignores_unpicklable_thread_lock_objects(self) -> None:
+        video_renderer._info_cache.clear()
+
+        class UnpicklableObj:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+
+        class LockedYDL:
+            process_calls = 0
+
+            def extract_info(self, _url, download=False):
+                return {
+                    "id": "vid_lock",
+                    "duration": 120.0,
+                    "formats": [{"format_id": "18", "url": "https://cdn.example/v.mp4"}],
+                    "requested_formats": [{"format_id": "18"}],
+                    "requested_downloads": [{"filepath": "source.mp4", "__postprocessors": [UnpicklableObj()]}],
+                    "cookiejar": UnpicklableObj(),
+                }
+
+            def process_ie_result(self, info, download=False):
+                LockedYDL.process_calls += 1
+                self.assert_safe = info
+                return info
+
+        ydl = LockedYDL()
+        with patch.object(video_renderer.config, "get_setting", side_effect=lambda _k, d="": d):
+            first = video_renderer._extract_info_cached(ydl, "https://youtube.com/watch?v=vid_lock", download=True)
+            second = video_renderer._extract_info_cached(ydl, "https://youtube.com/watch?v=vid_lock", download=True)
+
+        self.assertEqual(first["id"], "vid_lock")
+        self.assertEqual(LockedYDL.process_calls, 1)
+        self.assertNotIn("requested_downloads", second)
+        self.assertNotIn("requested_formats", second)
+        self.assertNotIn("cookiejar", second)
+        video_renderer._info_cache.clear()
+
+    def test_render_clip_auto_falls_back_to_libx264_on_hw_encoder_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ass_path = root / "karaoke.ass"
+            ass_path.write_text("[Script Info]\n", encoding="utf-8")
+            out_path = root / "out.mp4"
+            plan = {
+                "layout": "solo",
+                "source": {"w": 1280, "h": 720},
+                "crop": {"w": 405, "h": 720, "axis": "x"},
+                "solo": {"series": [[0.0, 0.5]]},
+                "output": {"width": 1080, "height": 1920},
+            }
+            encoders_tried = []
+
+            def fake_run(_src, out, _fc, enc, *_args, **_kwargs):
+                encoders_tried.append(enc)
+                if enc == "h264_qsv":
+                    raise video_renderer.RenderError("QSV busy")
+                out.write_bytes(b"mp4")
+                return out
+
+            with (
+                patch.object(video_renderer.config, "get_setting", side_effect=lambda _k, d="": d),
+                patch.object(video_renderer, "resolve_encoder", return_value="h264_qsv"),
+                patch.object(video_renderer, "_run_ffmpeg_render", side_effect=fake_run),
+            ):
+                result = video_renderer.render_clip("src.mp4", out_path, plan, ass_path, 0.0, 20.0)
+
+        self.assertEqual(encoders_tried, ["h264_qsv", "libx264"])
+        self.assertEqual(result, out_path)
+
+    def test_clip_words_keeps_monotonic_bounds_near_clip_end(self) -> None:
+        words = [
+            {"word": "ok", "start": 10.0, "end": 10.4},
+            {"word": "edge", "start": 29.99, "end": 30.3},
+        ]
+        rebased = subtitle_service.clip_words(words, 10.0, 30.0)
+        self.assertEqual(len(rebased), 2)
+        for item in rebased:
+            self.assertGreaterEqual(item["start"], 0.0)
+            self.assertLess(item["start"], item["end"])
+            self.assertLessEqual(item["end"], 20.0)
+
+    def test_run_render_only_falls_back_to_download_url_when_section_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source_file = root / "proj" / "source.mp4"
+            source_file.parent.mkdir(parents=True, exist_ok=True)
+            project = Project(
+                id="proj-retry",
+                source_type="url",
+                source_value="https://youtu.be/retry123",
+                transcript_json=json.dumps({"words": [{"word": "hi", "start": 10.0, "end": 10.5}]}),
+            )
+            clip = Clip(
+                id="clip-retry",
+                project_id="proj-retry",
+                title="Retry clip",
+                start_time=10.0,
+                end_time=35.0,
+                layout_type="solo",
+                output_format="9:16",
+            )
+            job = engine_app.Job("job-retry", "render")
+
+            def fake_download_url(_url, dest_dir, **_kwargs):
+                Path(dest_dir).mkdir(parents=True, exist_ok=True)
+                p = Path(dest_dir) / "source.mp4"
+                p.write_bytes(b"mp4")
+                return str(p)
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(engine_app, "get_clip", return_value=clip))
+                stack.enter_context(patch.object(engine_app, "get_project", return_value=project))
+                stack.enter_context(patch.object(engine_app, "update_clip"))
+                stack.enter_context(patch.object(engine_app, "refresh_project_clip_status"))
+                stack.enter_context(patch.object(engine_app.config, "resolve_project_dir", return_value=root / "proj"))
+                stack.enter_context(patch.object(engine_app.config, "resolve_clip_dir", return_value=root / "clip"))
+                stack.enter_context(patch.object(engine_app.config, "output_dir", return_value=root / "out"))
+                stack.enter_context(patch.object(engine_app.config, "get_setting", side_effect=lambda _k, d="": d))
+                stack.enter_context(patch.object(engine_app.ffmpeg_locator, "ffmpeg", return_value="ffmpeg.exe"))
+                stack.enter_context(patch.object(engine_app.video_renderer, "download_clip_section", side_effect=video_renderer.RenderError("WinError 50")))
+                stack.enter_context(patch.object(engine_app.video_renderer, "download_url", side_effect=fake_download_url))
+                stack.enter_context(patch.object(engine_app.face_tracker, "track_clip", return_value={"layout": "solo", "source": {"w": 1280, "h": 720}, "crop": {"w": 405, "h": 720, "axis": "x"}, "solo": {"series": [[0.0, 0.5]]}}))
+                stack.enter_context(patch.object(engine_app.video_renderer, "render_clip", side_effect=lambda _s, out, *_a, **_k: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"mp4"), out)[2]))
+                stack.enter_context(patch.object(engine_app.video_renderer, "extract_thumbnail", side_effect=lambda _s, p, **_k: Path(p)))
+                result = engine_app.run_render_only(job, clip.id, {})
+
+        self.assertEqual(result["clip_id"], "clip-retry")
 
 
 if __name__ == "__main__":

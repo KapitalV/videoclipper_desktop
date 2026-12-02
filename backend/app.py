@@ -1244,23 +1244,45 @@ def run_render_only(job: Job, clip_id: str, options: Dict[str, Any]) -> Dict[str
     render_start = float(clip.start_time)
     render_end = float(clip.end_time)
     if project.source_type == "url":
-        emit_stage(job, "download", "running", 0.02, "Downloading this clip's source section")
-        try:
-            source_path, padded_start, _padded_end = video_renderer.download_clip_section(
-                project.source_value,
-                clip.start_time,
-                clip.end_time,
-                clip_dir / "source-section.mp4",
-                ffmpeg_locator.ffmpeg(),
-                progress_cb=lambda msg, frac: stage_progress(
-                    job, "download", msg, frac, 0.02, 0.13
-                ),
-            )
-        except video_renderer.RenderError as exc:
-            raise RenderJobError(str(exc)) from exc
-        render_start = max(0.0, float(clip.start_time) - padded_start)
-        render_end = render_start + (float(clip.end_time) - float(clip.start_time))
-        emit_stage(job, "download", "done", 0.15, "Clip source section ready")
+        project_dir = config.resolve_project_dir(clip.project_id)
+        cached_source = project_dir / "source.mp4"
+        if cached_source.is_file() and cached_source.stat().st_size > 0:
+            source_path = str(cached_source)
+        else:
+            emit_stage(job, "download", "running", 0.02, "Downloading this clip's source section")
+            try:
+                source_path, padded_start, _padded_end = video_renderer.download_clip_section(
+                    project.source_value,
+                    clip.start_time,
+                    clip.end_time,
+                    clip_dir / "source-section.mp4",
+                    ffmpeg_locator.ffmpeg(),
+                    progress_cb=lambda msg, frac: stage_progress(
+                        job, "download", msg, frac, 0.02, 0.13
+                    ),
+                )
+                render_start = max(0.0, float(clip.start_time) - padded_start)
+                render_end = render_start + (float(clip.end_time) - float(clip.start_time))
+            except video_renderer.RenderError as exc:
+                emit_stage(
+                    job,
+                    "download",
+                    "running",
+                    0.06,
+                    f"Section download failed ({exc}); downloading 720p fallback source",
+                )
+                try:
+                    source_path = video_renderer.download_url(
+                        project.source_value,
+                        project_dir,
+                        progress_cb=lambda msg, frac: stage_progress(
+                            job, "download", msg, frac, 0.06, 0.09
+                        ),
+                        max_height=720,
+                    )
+                except video_renderer.RenderError as fallback_exc:
+                    raise RenderJobError(str(fallback_exc)) from fallback_exc
+            emit_stage(job, "download", "done", 0.15, "Clip source section ready")
     elif not Path(source_path).is_file():
         raise RenderJobError(f"Source media not found: {source_path}")
 

@@ -37,6 +37,25 @@ _encoder_cache: Dict[str, str] = {}
 _YTDLP_INFO_CACHE_TTL_SECONDS = 1500.0
 _info_cache_lock = threading.Lock()
 _info_cache: Dict[Tuple[str, str, str], Tuple[float, Dict]] = {}
+_UNCACHEABLE_INFO_KEYS = {
+    "requested_downloads",
+    "requested_formats",
+    "requested_subtitles",
+    "format",
+    "format_id",
+    "ext",
+    "url",
+    "_filename",
+    "filename",
+    "filepath",
+    "cookiejar",
+    "__postprocessors",
+    "__files_to_merge",
+    "__finaldir",
+    "__real_download",
+    "__write_download_archive",
+    "__pending_error",
+}
 
 
 class RenderError(RuntimeError):
@@ -95,6 +114,27 @@ def _info_cache_key(url: str) -> Tuple[str, str, str]:
     return (url.strip(), browser, profile)
 
 
+def _clone_cacheable_info(info: Dict, ydl=None) -> Optional[Dict]:
+    """Return a deep-copied yt-dlp metadata dict safe from _thread.lock objects."""
+    if not isinstance(info, dict):
+        return None
+    candidate = info
+    if ydl is not None and hasattr(ydl, "sanitize_info"):
+        try:
+            sanitized = ydl.sanitize_info(info, remove_private_keys=False)
+            if isinstance(sanitized, dict):
+                candidate = sanitized
+        except Exception:
+            candidate = info
+    stripped = {
+        key: value for key, value in candidate.items() if key not in _UNCACHEABLE_INFO_KEYS
+    }
+    try:
+        return copy.deepcopy(stripped)
+    except Exception:
+        return None
+
+
 def _get_cached_info(cache_key: Tuple[str, str, str]) -> Optional[Dict]:
     now = time.monotonic()
     with _info_cache_lock:
@@ -105,18 +145,23 @@ def _get_cached_info(cache_key: Tuple[str, str, str]) -> Optional[Dict]:
         if now >= expires_at:
             _info_cache.pop(cache_key, None)
             return None
-        return copy.deepcopy(info)
+        try:
+            return copy.deepcopy(info)
+        except Exception:
+            _info_cache.pop(cache_key, None)
+            return None
 
 
-def _set_cached_info(cache_key: Tuple[str, str, str], info: Dict) -> None:
-    if not isinstance(info, dict):
+def _set_cached_info(cache_key: Tuple[str, str, str], info: Dict, ydl=None) -> None:
+    cloned = _clone_cacheable_info(info, ydl=ydl)
+    if cloned is None:
         return
     with _info_cache_lock:
         if len(_info_cache) > 16:
             _info_cache.clear()
         _info_cache[cache_key] = (
             time.monotonic() + _YTDLP_INFO_CACHE_TTL_SECONDS,
-            copy.deepcopy(info),
+            cloned,
         )
 
 
@@ -138,7 +183,7 @@ def _extract_info_cached(ydl, url: str, *, download: bool) -> Dict:
             _clear_cached_info(cache_key)
     info = ydl.extract_info(url, download=download)
     if isinstance(info, dict):
-        _set_cached_info(cache_key, info)
+        _set_cached_info(cache_key, info, ydl=ydl)
     return info
 
 
@@ -563,29 +608,17 @@ def build_filter_complex(plan: Dict, ass_filename: str) -> Tuple[str, Tuple[int,
 # ---------------------------------------------------------------------------
 
 
-def render_clip(
+def _run_ffmpeg_render(
     video_path: str,
     output_path: Path,
-    crop_plan: Dict,
-    ass_path: Path,
-    clip_start: float,
-    clip_duration: float,
+    filter_complex: str,
+    chosen_encoder: str,
+    start: float,
+    duration: float,
+    ass_dir: Path,
     progress_cb: ProgressCb = None,
-    encoder: Optional[str] = None,
 ) -> Path:
-    """Render one clip to the crop plan's requested output dimensions.
-
-    Input seeking (`-ss` before `-i`) resets timestamps to 0, which is exactly
-    what the clip-relative crop expressions and karaoke ASS timings expect.
-    The ffmpeg process runs with cwd=ass_path.parent so the `ass` filter can
-    reference the subtitle file by bare filename (avoids Windows `C\\:` escaping).
-    """
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    chosen_encoder = resolve_encoder(encoder)
-    filter_complex, (out_w, out_h) = build_filter_complex(crop_plan, ass_path.name)
-    start = max(0.0, float(clip_start))
-    duration = max(0.5, float(clip_duration))
-
+    """Execute one ffmpeg crop + ASS subtitle burn-in pass."""
     command = [
         ffmpeg_locator.ffmpeg(),
         "-hide_banner", "-loglevel", "error", "-y",
@@ -608,7 +641,7 @@ def render_clip(
 
     process = subprocess.Popen(
         command,
-        cwd=str(ass_path.parent),
+        cwd=str(ass_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -668,6 +701,44 @@ def render_clip(
     if progress_cb:
         progress_cb(f"Rendering with {chosen_encoder}", 1.0)
     return output_path
+
+
+def render_clip(
+    video_path: str,
+    output_path: Path,
+    crop_plan: Dict,
+    ass_path: Path,
+    clip_start: float,
+    clip_duration: float,
+    progress_cb: ProgressCb = None,
+    encoder: Optional[str] = None,
+) -> Path:
+    """Render one clip to the crop plan's requested output dimensions.
+
+    Input seeking (`-ss` before `-i`) resets timestamps to 0, which is exactly
+    what the clip-relative crop expressions and karaoke ASS timings expect.
+    The ffmpeg process runs with cwd=ass_path.parent so the `ass` filter can
+    reference the subtitle file by bare filename (avoids Windows `C\\:` escaping).
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    chosen_encoder = resolve_encoder(encoder)
+    filter_complex, (_out_w, _out_h) = build_filter_complex(crop_plan, ass_path.name)
+    start = max(0.0, float(clip_start))
+    duration = max(0.5, float(clip_duration))
+
+    try:
+        return _run_ffmpeg_render(
+            video_path, output_path, filter_complex, chosen_encoder,
+            start, duration, ass_path.parent, progress_cb=progress_cb,
+        )
+    except RenderError:
+        auto_requested = (encoder or config.get_setting("hw_encoder", "auto") or "auto").lower() == "auto"
+        if chosen_encoder != "libx264" and auto_requested:
+            return _run_ffmpeg_render(
+                video_path, output_path, filter_complex, "libx264",
+                start, duration, ass_path.parent, progress_cb=progress_cb,
+            )
+        raise
 
 
 def extract_thumbnail(
