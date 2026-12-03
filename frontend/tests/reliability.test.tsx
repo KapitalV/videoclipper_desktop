@@ -2,11 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { renderToStaticMarkup } from "react-dom/server";
-import { clearBackendCache, getBackendBase, healthApi, clipStreamUrl, subscribeJob } from "../src/lib/api";
+import { clearBackendCache, getBackendBase, healthApi, clipStreamUrl, clipDownloadUrl, sanitizeClipFilename, subscribeJob } from "../src/lib/api";
 import { useAppStore } from "../src/stores/useAppStore";
 import ProcessingTimeline from "../src/components/clipper/ProcessingTimeline";
 import LiveAnalysis from "../src/components/clipper/LiveAnalysis";
-import type { Clip, JobEvent } from "../src/types";
+import ClipCard from "../src/components/clipper/ClipCard";
+import HistoryView from "../src/components/history/HistoryView";
+import SettingsModal from "../src/components/settings/SettingsModal";
+import type { Clip, JobEvent, Project } from "../src/types";
 import { isCompleteLicenseKey } from "../src/lib/licenseKey";
 import LicenseGate from "../src/components/licensing/LicenseGate";
 import { useLicenseStore } from "../src/stores/useLicenseStore";
@@ -259,4 +262,78 @@ test("a new rerender can report failure on a previously ready clip", async (t) =
   FakeEventSource.instances[0].emit({ type: "clip", clip: clip("existing", "error") }, 1);
   assert.equal(useAppStore.getState().clips[0].status, "error");
   assert.equal(useAppStore.getState().clips[0].error, "Injected render failure");
+});
+
+test("sanitizeClipFilename and clipDownloadUrl produce safe title downloads", async (t) => {
+  const globals = globalThis as any;
+  const originalWindow = globals.window;
+  const originalTauri = globals.isTauri;
+  globals.isTauri = false;
+  globals.window = { location: new URL("http://localhost:5174") };
+  t.after(() => {
+    globals.window = originalWindow;
+    globals.isTauri = originalTauri;
+    clearBackendCache();
+  });
+  clearBackendCache();
+
+  assert.equal(sanitizeClipFilename('01 · Wild: <GTA 6>? /Chaos* | "Test"'), "01 · Wild GTA 6 Chaos Test.mp4");
+  assert.equal(sanitizeClipFilename("CON"), "CON_clip.mp4");
+  const dl = new URL(await clipDownloadUrl("clip-123"));
+  assert.equal(dl.pathname, "/api/clips/clip-123/download");
+});
+
+test("SettingsModal output location, ClipCard Save, and History Content view render cleanly", () => {
+  const settingsHtml = renderCurrentState(<SettingsModal open={true} onClose={() => {}} />);
+  assert.match(settingsHtml, /Saved shorts location/);
+  assert.match(settingsHtml, /Browse/);
+  assert.match(settingsHtml, /Default/);
+
+  const sampleClip: Clip = {
+    ...clip("01 · My Viral Hook", "ready"),
+    video_path: "C:\\Shorts\\01 · My Viral Hook.mp4",
+    seo_title: "My Viral Hook Explained Fast",
+    seo_description: "Full breakdown of the viral hook.\n\n#Viral #Shorts",
+  };
+  const readyClipHtml = renderCurrentState(
+    <ClipCard clip={sampleClip} onOpen={() => {}} onPublish={() => {}} />,
+  );
+  assert.match(readyClipHtml, /Save short to any location/);
+
+  const sampleProject: Project = {
+    id: "project-1",
+    title: "GTA 6 Breakdown",
+    source_type: "url",
+    source_value: "https://youtu.be/example",
+    status: "ready",
+    duration: 600,
+    output_format: "9:16",
+    output_width: 1080,
+    output_height: 1920,
+    processing_seconds: 120,
+    processing_started_at: null,
+    completed_at: null,
+    total_clips: 1,
+    ready_clips: 1,
+    failed_clips: 0,
+    language: "en",
+    error: "",
+    created_at: "2026-12-03T12:00:00Z",
+  };
+  const historyHtml = renderCurrentState(
+    <HistoryView
+      onOpenClip={() => {}}
+      onPublishClip={() => {}}
+      initialProjects={[sampleProject]}
+      initialClipsByProject={{ "project-1": [sampleClip] }}
+      initialExpandedProjectId="project-1"
+    />,
+  );
+  assert.match(historyHtml, /Content view/);
+  assert.match(historyHtml, /Output clips SEO content \(1\)/);
+  assert.match(historyHtml, /01 · My Viral Hook\.mp4/);
+  assert.match(historyHtml, /My Viral Hook Explained Fast/);
+  assert.match(historyHtml, /Full breakdown of the viral hook\./);
+  assert.match(historyHtml, /Save As/);
+  assert.match(historyHtml, /Refresh SEO/);
 });

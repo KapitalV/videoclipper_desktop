@@ -18,8 +18,8 @@ export default function CloudPublisher({ clip }: CloudPublisherProps) {
 
   useEffect(() => {
     if (clip) {
-      setTitle(clip.title);
-      setDescription(clip.rationale || "");
+      setTitle(clip.seo_title || clip.title);
+      setDescription(clip.seo_description || clip.rationale || "");
       setResult(null);
       setError("");
     }

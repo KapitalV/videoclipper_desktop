@@ -336,7 +336,7 @@ export default function App() {
               {activeView === "clipper" && <ClipperView onOpen={setPreviewClip} onPublish={handlePublish} />}
               {activeView === "dubbing" && <VoiceDubbingPanel />}
               {activeView === "gallery" && <CloudPublisher clip={publishClip} />}
-              {activeView === "history" && <HistoryView onOpenClip={setPreviewClip} />}
+              {activeView === "history" && <HistoryView onOpenClip={setPreviewClip} onPublishClip={handlePublish} />}
             </div>
           </main>
         </div>

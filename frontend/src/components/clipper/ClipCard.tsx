@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { CloudUpload, Download, Loader2, Maximize2, RotateCcw, Sparkles } from "lucide-react";
+import { Check, CloudUpload, Download, Loader2, Maximize2, RotateCcw, Sparkles } from "lucide-react";
 import type { Clip } from "../../types";
-import { clipStreamUrl, clipThumbUrl, projectsApi } from "../../lib/api";
+import { clipStreamUrl, clipThumbUrl, projectsApi, saveClipToUserLocation } from "../../lib/api";
 import { useAppStore } from "../../stores/useAppStore";
 
 function scoreColor(score: number): string {
@@ -23,6 +23,7 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
   const [posterUrl, setPosterUrl] = useState("");
   const [rerendering, setRerendering] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState("");
   const watchJob = useAppStore((state) => state.watchJob);
   const isReady = clip.status === "ready" && Boolean(clip.video_path);
@@ -63,21 +64,16 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
   };
 
   const saveVideo = async () => {
-    if (!videoUrl || !mediaReady) return;
+    if (!mediaReady || saving) return;
     setSaving(true);
     setSaveError("");
+    setSavedNotice(false);
     try {
-      const response = await fetch(videoUrl);
-      if (!response.ok) throw new Error(`Download failed (${response.status}).`);
-      const blobUrl = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = `${clip.title.replace(/[^\w-]+/g, "_")}.mp4`;
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+      const outcome = await saveClipToUserLocation(clip);
+      if (outcome.saved) {
+        setSavedNotice(true);
+        window.setTimeout(() => setSavedNotice(false), 2000);
+      }
     } catch (reason) {
       setSaveError(reason instanceof Error ? reason.message : "Could not save this short.");
     } finally {
@@ -160,12 +156,12 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
           </button>
           <button
             className={`btn-secondary flex-1 ${compact ? "!px-1 !py-1" : "!px-2 !py-1.5 !text-xs"}`}
-            title="Save short"
+            title="Save short to any location"
             onClick={() => void saveVideo()}
             disabled={!mediaReady || saving}
           >
-            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-            {!compact && (saving ? "Saving" : "Save")}
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : savedNotice ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Download className="h-3.5 w-3.5" />}
+            {!compact && (saving ? "Saving" : savedNotice ? "Saved" : "Save")}
           </button>
           <button
             className={`btn-secondary flex-1 ${compact ? "!px-1 !py-1" : "!px-2 !py-1.5 !text-xs"}`}

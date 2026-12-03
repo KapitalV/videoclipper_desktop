@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Loader2, X } from "lucide-react";
+import { ArrowLeft, Check, Download, Loader2, X } from "lucide-react";
 
-import { clipStreamUrl } from "../../lib/api";
+import { clipStreamUrl, saveClipToUserLocation } from "../../lib/api";
 import type { Clip } from "../../types";
 
 interface ClipPreviewModalProps {
@@ -12,6 +12,26 @@ interface ClipPreviewModalProps {
 export default function ClipPreviewModal({ clip, onClose }: ClipPreviewModalProps) {
   const [videoUrl, setVideoUrl] = useState("");
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const saveVideo = async () => {
+    if (!clip || saving) return;
+    setSaving(true);
+    setError("");
+    setSavedNotice(false);
+    try {
+      const outcome = await saveClipToUserLocation(clip);
+      if (outcome.saved) {
+        setSavedNotice(true);
+        window.setTimeout(() => setSavedNotice(false), 2000);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not save this short.");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (!clip) return;
@@ -59,9 +79,20 @@ export default function ClipPreviewModal({ clip, onClose }: ClipPreviewModalProp
         <p className="mx-4 truncate text-sm font-medium text-zinc-200" title={clip.title}>
           {clip.title}
         </p>
-        <button className="btn-secondary !py-1.5" onClick={onClose} aria-label="Exit video player">
-          Exit player <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            className="btn-secondary !py-1.5"
+            onClick={() => void saveVideo()}
+            disabled={saving || !clip.video_path}
+            title="Save short to any location"
+          >
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : savedNotice ? <Check className="h-4 w-4 text-emerald-400" /> : <Download className="h-4 w-4" />}
+            {saving ? "Saving…" : savedNotice ? "Saved" : "Save As"}
+          </button>
+          <button className="btn-secondary !py-1.5" onClick={onClose} aria-label="Exit video player">
+            Exit player <X className="h-4 w-4" />
+          </button>
+        </div>
       </header>
 
       <div className="flex min-h-0 flex-1 items-center justify-center p-5" onClick={onClose}>

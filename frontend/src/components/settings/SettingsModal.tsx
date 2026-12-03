@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Eye, EyeOff, KeyRound, Loader2, Pencil, RefreshCw, Save, ServerCog, Trash2, X } from "lucide-react";
+import { Eye, EyeOff, FolderOpen, KeyRound, Loader2, Pencil, RefreshCw, RotateCcw, Save, ServerCog, Trash2, X } from "lucide-react";
 import type { EngineSettings } from "../../types";
 import { ApiError, clearBackendCache, settingsApi } from "../../lib/api";
 import { useAppStore } from "../../stores/useAppStore";
@@ -33,6 +33,30 @@ export default function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [restartRequired, setRestartRequired] = useState(false);
   const [error, setError] = useState("");
   const jobsRunning = useAppStore((state) => Object.values(state.activeJobs).some((job) => !job.done));
+
+  const browseOutputDir = async () => {
+    setError("");
+    try {
+      const { isTauri } = await import("@tauri-apps/api/core");
+      if (!isTauri()) {
+        setError("Folder browsing requires the desktop app; type or paste the folder path directly.");
+        return;
+      }
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const current = (values.output_dir ?? settings?.output_dir ?? "").trim();
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: current || undefined,
+        title: "Choose folder for saved output shorts",
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        update("output_dir", selected.trim());
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not open folder picker.");
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -322,6 +346,39 @@ export default function SettingsModal({ open, onClose }: SettingsModalProps) {
                 <option value="center">Center screen</option>
               </select>
             </div>
+          </div>
+
+          <div className="mt-3">
+            <label className="mb-1 block text-xs text-zinc-500">Saved shorts location</label>
+            <div className="flex items-center gap-2">
+              <input
+                className="field flex-1 font-mono text-xs"
+                type="text"
+                placeholder="Default (%APPDATA%\\ElectroShorts\\projects)"
+                value={values.output_dir ?? settings?.output_dir ?? ""}
+                onChange={(event) => update("output_dir", event.target.value)}
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn-secondary flex shrink-0 items-center gap-1.5 px-2.5 py-2 text-xs"
+                onClick={() => void browseOutputDir()}
+                title="Browse output folder"
+              >
+                <FolderOpen className="h-3.5 w-3.5" /> Browse
+              </button>
+              <button
+                type="button"
+                className="btn-secondary flex shrink-0 items-center gap-1 px-2.5 py-2 text-xs"
+                onClick={() => update("output_dir", "")}
+                title="Reset to default projects folder"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Default
+              </button>
+            </div>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+              Each rendered clip is saved here using its clip title (.mp4). Leave empty to use the default projects folder.
+            </p>
           </div>
         </section>
 

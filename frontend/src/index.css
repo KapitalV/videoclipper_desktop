@@ -135,7 +135,7 @@ button:active {
   }
 
   .history-card {
-    @apply flex flex-col gap-4 rounded-xl border border-zinc-800 bg-[#090e0c] p-4 transition-colors hover:border-emerald-950 lg:flex-row lg:items-center lg:justify-between;
+    @apply flex flex-col gap-4 rounded-xl border border-zinc-800 bg-[#090e0c] p-4 transition-colors hover:border-emerald-950;
   }
 
   .history-stat {

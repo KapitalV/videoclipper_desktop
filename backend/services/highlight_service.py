@@ -3,8 +3,8 @@
 In Fast Cloud mode, sends the timestamped transcript to Google Gemini 3.6 Flash and requires
 structured JSON output describing 5-6 vertical clips:
 
-    {"clips": [{"title", "start_time", "end_time", "hook_score",
-                "rationale", "layout_type": "solo"|"split"}]}
+    {"clips": [{"title", "seo_title", "seo_description", "start_time",
+                "end_time", "hook_score", "rationale", "layout_type": "solo"|"split"}]}
 
 Falls back to a local Ollama server (OpenAI-compatible endpoint at
 http://127.0.0.1:11434/v1) when no Gemini key is configured, and finally to a
@@ -51,9 +51,11 @@ STRICT RULES:
 6. "layout_type": use "split" ONLY when two different people speak in the clip for most of its
    duration (interview/podcast exchange). Otherwise use "solo".
 7. Prefer moments that do not need prior context to be understood.
+8. "seo_title": a search-optimized YouTube Shorts / Reels title (max 70 chars) with clear keywords.
+9. "seo_description": a 2-3 sentence SEO description summarizing the value/story of this clip plus 3-5 relevant hashtags (e.g. #Shorts #Reels).
 
 Respond with ONLY valid JSON in exactly this shape:
-{{"clips": [{{"title": str, "start_time": float, "end_time": float, "hook_score": int,
+{{"clips": [{{"title": str, "seo_title": str, "seo_description": str, "start_time": float, "end_time": float, "hook_score": int,
 "rationale": str, "layout_type": "solo"|"split"}}]}}"""
 
 
@@ -124,7 +126,7 @@ def _call_gemini(prompt: str) -> str:
                     "generationConfig": {
                         "temperature": 0.4,
                         "responseMimeType": "application/json",
-                        "maxOutputTokens": 4096,
+                        "maxOutputTokens": 8192,
                     },
                 },
                 timeout=15.0,
@@ -233,6 +235,112 @@ def _ollama_is_local() -> bool:
         return False
 
 
+def _clean_seo_title(title: str) -> str:
+    cleaned = re.sub(r"^\d+\s*[·\-–—|:]\s*", "", str(title or "").strip()).strip()
+    return (cleaned or str(title or "").strip() or "Untitled short")[:100]
+
+
+def clip_transcript_excerpt(transcript: Dict[str, Any], start_time: float, end_time: float, max_chars: int = 320) -> str:
+    """Return spoken transcript text falling inside [start_time, end_time]."""
+    segments = transcript.get("segments") or []
+    parts = [
+        str(seg.get("text") or "").strip()
+        for seg in segments
+        if float(seg.get("end", 0.0)) > start_time - 0.25 and float(seg.get("start", 0.0)) < end_time + 0.25
+    ]
+    joined = " ".join(part for part in parts if part).strip()
+    if not joined:
+        words = transcript.get("words") or []
+        joined = " ".join(
+            str(w.get("word") or "").strip()
+            for w in words
+            if float(w.get("end", 0.0)) > start_time - 0.25 and float(w.get("start", 0.0)) < end_time + 0.25
+        ).strip()
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 1].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+    return joined
+
+
+def _keyword_hashtags(text: str, limit: int = 4) -> List[str]:
+    stop = {
+        "about", "after", "before", "being", "between", "could", "every", "first",
+        "going", "having", "never", "other", "really", "should", "since", "still",
+        "their", "there", "these", "thing", "think", "those", "through", "today",
+        "under", "until", "using", "where", "which", "while", "would", "yours",
+    }
+    tags: List[str] = []
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", text or ""):
+        low = token.lower()
+        if low in stop:
+            continue
+        tag = f"#{token[:1].upper()}{token[1:]}"
+        if tag not in tags:
+            tags.append(tag)
+        if len(tags) >= limit:
+            break
+    for base in ("#Shorts", "#Reels"):
+        if base not in tags:
+            tags.append(base)
+    return tags[:limit + 2]
+
+
+def synthesize_clip_seo(
+    title: str,
+    rationale: str = "",
+    transcript_excerpt: str = "",
+) -> tuple[str, str]:
+    """Build deterministic SEO title and description when AI fields are absent."""
+    seo_title = _clean_seo_title(title)
+    parts: List[str] = []
+    clean_excerpt = str(transcript_excerpt or "").strip()
+    clean_rationale = str(rationale or "").strip()
+    if clean_excerpt:
+        parts.append(f'"{clean_excerpt}"')
+    if clean_rationale and clean_rationale.lower() not in clean_excerpt.lower():
+        parts.append(clean_rationale)
+    if not parts:
+        parts.append(f"Watch {seo_title} in full vertical short format.")
+    tags = " ".join(_keyword_hashtags(f"{seo_title} {clean_excerpt}"))
+    seo_description = f"{' '.join(parts)}\n\n{tags}".strip()
+    return seo_title, seo_description
+
+
+def generate_clip_seo(
+    title: str,
+    rationale: str = "",
+    transcript_excerpt: str = "",
+    processing_mode: Optional[str] = None,
+) -> tuple[str, str]:
+    """Generate SEO title and description via AI when enabled, else synthesize cleanly."""
+    fallback_title, fallback_desc = synthesize_clip_seo(title, rationale, transcript_excerpt)
+    mode = (processing_mode or config.get_setting("processing_mode", "offline") or "offline").strip().lower()
+    if mode != "fast_cloud":
+        return fallback_title, fallback_desc
+    prompt = (
+        "Generate YouTube Shorts / Instagram Reels SEO metadata for this video clip.\n"
+        f"Clip title: {fallback_title}\n"
+        f"Hook rationale: {rationale or 'High-retention short segment'}\n"
+        f"Transcript excerpt: {transcript_excerpt or '(no transcript excerpt)'}\n\n"
+        'Return ONLY valid JSON: {"seo_title": str, "seo_description": str}. '
+        "Keep seo_title under 70 characters and seo_description to 2-3 sentences plus 3-5 relevant hashtags."
+    )
+    providers = []
+    if config.has_setting("gemini_api_key"):
+        providers.append(_call_gemini)
+    if config.get_setting("groq_api_key"):
+        providers.append(_call_groq)
+    for fn in providers:
+        try:
+            parsed = _extract_json(fn(prompt))
+            ai_title = str(parsed.get("seo_title") or "").strip()[:100]
+            ai_desc = str(parsed.get("seo_description") or "").strip()[:1000]
+            if ai_title and ai_desc:
+                return ai_title, ai_desc
+        except HighlightError:
+            continue
+    return fallback_title, fallback_desc
+
+
 def _normalize_candidates(parsed: Any) -> List[Dict[str, Any]]:
     candidates = parsed.get("clips") if isinstance(parsed, dict) else None
     if not isinstance(candidates, list):
@@ -250,12 +358,18 @@ def _normalize_candidates(parsed: Any) -> List[Dict[str, Any]]:
                 continue
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+        title = str(item.get("title") or "Untitled clip").strip()[:80] or "Untitled clip"
+        rationale = str(item.get("rationale") or "").strip()
+        seo_title = str(item.get("seo_title") or "").strip()[:100]
+        seo_description = str(item.get("seo_description") or "").strip()[:1000]
         clips.append({
-            "title": str(item.get("title") or "Untitled clip").strip()[:80] or "Untitled clip",
+            "title": title,
+            "seo_title": seo_title,
+            "seo_description": seo_description,
             "start_time": start,
             "end_time": end,
             "hook_score": max(0, min(100, int(score))),
-            "rationale": str(item.get("rationale") or "").strip(),
+            "rationale": rationale,
             "layout_type": "split" if item.get("layout_type") == "split" else "solo",
         })
     if not clips:
@@ -554,5 +668,13 @@ def detect_highlights(
         detection_provider = "Local Heuristic"
 
     for clip in clips:
+        excerpt = clip_transcript_excerpt(transcript, float(clip["start_time"]), float(clip["end_time"]))
+        fallback_title, fallback_desc = synthesize_clip_seo(
+            clip.get("title", ""), clip.get("rationale", ""), excerpt
+        )
+        if not clip.get("seo_title"):
+            clip["seo_title"] = fallback_title
+        if not clip.get("seo_description"):
+            clip["seo_description"] = fallback_desc
         clip["detection_provider"] = detection_provider
     return clips

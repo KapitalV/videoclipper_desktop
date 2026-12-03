@@ -57,6 +57,8 @@ class Clip(SQLModel, table=True):
     thumb_path: str = ""
     subtitle_path: str = ""
     crop_plan_json: str = ""
+    seo_title: str = ""
+    seo_description: str = ""
     error: str = ""
     created_at: datetime.datetime = Field(default_factory=_utcnow)
 
@@ -81,6 +83,7 @@ class PublishRecord(SQLModel, table=True):
     page_url: str = ""
     html: str = ""
     title: str = ""
+    description: str = ""
     created_at: datetime.datetime = Field(default_factory=_utcnow)
 
 
@@ -121,6 +124,11 @@ def init_db() -> None:
         "clip": {
             "output_format": "TEXT NOT NULL DEFAULT '9:16'",
             "detection_provider": "TEXT NOT NULL DEFAULT ''",
+            "seo_title": "TEXT NOT NULL DEFAULT ''",
+            "seo_description": "TEXT NOT NULL DEFAULT ''",
+        },
+        "publishrecord": {
+            "description": "TEXT NOT NULL DEFAULT ''",
         },
     }
     with engine.begin() as connection:

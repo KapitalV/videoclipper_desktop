@@ -164,6 +164,10 @@ export const projectsApi = {
   remove: (projectId: string) => request<{ deleted: string }>(`/api/projects/${projectId}`, { method: "DELETE" }),
   rerender: (clipId: string, options: { layout_type?: string; subtitle_style?: string; hw_encoder?: string }) =>
     request<{ job_id: string; clip_id: string }>(`/api/clips/${clipId}/rerender`, jsonInit("POST", options)),
+  saveClip: (clipId: string, destination: string) =>
+    request<{ saved_path: string; filename: string }>(`/api/clips/${clipId}/save`, jsonInit("POST", { destination })),
+  refreshSeo: (clipId: string) =>
+    request<Clip>(`/api/clips/${clipId}/seo`, jsonInit("POST", {})),
 };
 
 // ---------------------------------------------------------------------------
@@ -304,7 +308,61 @@ export async function clipThumbUrl(clipId: string): Promise<string> {
 }
 
 export async function clipDownloadUrl(clipId: string): Promise<string> {
-  return clipStreamUrl(clipId);
+  return mediaUrl(`/api/clips/${encodeURIComponent(clipId)}/download`);
+}
+
+const WINDOWS_RESERVED_NAMES = new Set([
+  "CON", "PRN", "AUX", "NUL",
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
+
+export function sanitizeClipFilename(title: string, fallbackId = "clip"): string {
+  const withoutInvalid = String(title || "")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[. ]+|[. ]+$/g, "");
+  const cleanFallback =
+    String(fallbackId || "clip")
+      .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "_")
+      .trim() || "clip";
+  let stem = withoutInvalid || cleanFallback;
+  if (stem.length > 120) stem = stem.slice(0, 120).replace(/[. ]+$/g, "") || "clip";
+  if (WINDOWS_RESERVED_NAMES.has(stem.toUpperCase())) stem = `${stem}_clip`;
+  return `${stem}.mp4`;
+}
+
+export async function saveClipToUserLocation(
+  clip: Pick<Clip, "id" | "title" | "video_path">,
+): Promise<{ saved: boolean; path?: string; filename: string }> {
+  const filename = sanitizeClipFilename(clip.title, `clip_${clip.id.slice(0, 8)}`);
+  const { isTauri } = await import("@tauri-apps/api/core");
+  if (isTauri()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const lastSep = Math.max(clip.video_path.lastIndexOf("\\"), clip.video_path.lastIndexOf("/"));
+    const folder = lastSep > 0 ? clip.video_path.slice(0, lastSep) : "";
+    const defaultPath = folder
+      ? `${folder}${folder.includes("\\") ? "\\" : "/"}${filename}`
+      : filename;
+    const destination = await save({
+      title: "Save short as",
+      defaultPath,
+      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+    });
+    if (!destination) return { saved: false, filename };
+    const result = await projectsApi.saveClip(clip.id, destination);
+    return { saved: true, path: result.saved_path, filename: result.filename };
+  }
+
+  const downloadUrl = await clipDownloadUrl(clip.id);
+  const link = document.createElement("a");
+  link.href = downloadUrl;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  return { saved: true, filename };
 }
 
 export async function jobResultUrl(jobId: string): Promise<string> {

@@ -23,6 +23,8 @@ export interface Clip {
   video_path: string;
   thumb_path: string;
   subtitle_path: string;
+  seo_title?: string;
+  seo_description?: string;
   error: string;
   created_at: string;
 }

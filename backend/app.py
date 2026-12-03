@@ -20,12 +20,14 @@ import datetime
 import hmac
 import json
 import os
+import shutil
 import threading
 import time
 import traceback
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote
 
 import config
 import database
@@ -78,7 +80,7 @@ async def protect_local_api(request: Request, call_next):
         return JSONResponse(status_code=503, content={"detail": "Desktop session unavailable"})
     if config.ENGINE_TOKEN and request.method != "OPTIONS":
         supplied = request.headers.get("x-electro-token", "")
-        media_route = request.url.path.endswith(("/stream", "/thumb", "/events"))
+        media_route = request.url.path.endswith(("/stream", "/thumb", "/events", "/download"))
         if not supplied and media_route:
             supplied = request.query_params.get("session", "")
         if not supplied or not hmac.compare_digest(supplied, config.ENGINE_TOKEN):
@@ -380,6 +382,10 @@ class SettingsUpdateRequest(BaseModel):
     values: Dict[str, str] = {}
 
 
+class ClipSaveRequest(BaseModel):
+    destination: str = Field(min_length=1)
+
+
 # ---------------------------------------------------------------------------
 # Startup / health
 # ---------------------------------------------------------------------------
@@ -469,6 +475,25 @@ def update_settings(payload: SettingsUpdateRequest) -> Dict[str, Any]:
         "r2_access_key", "r2_secret_key",
     }
     cleaned = {key: str(value) for key, value in payload.values.items() if key in allowed}
+    if "output_dir" in cleaned:
+        raw_dir = cleaned["output_dir"].strip()
+        if not raw_dir:
+            cleaned["output_dir"] = ""
+        else:
+            target_dir = Path(raw_dir).expanduser()
+            if target_dir.exists() and not target_dir.is_dir():
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "INVALID_OUTPUT_DIR", "message": "Saved shorts location must be a folder path, not a file."},
+                )
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "INVALID_OUTPUT_DIR", "message": f"Cannot use output folder '{raw_dir}': {exc}"},
+                ) from exc
+            cleaned["output_dir"] = str(target_dir)
     config.set_settings_bulk(cleaned)
     return config.runtime_snapshot()
 
@@ -524,21 +549,68 @@ def list_projects_endpoint() -> List[Dict[str, Any]]:
     return payloads
 
 
+def _enrich_clip_seo(
+    clip_data: Dict[str, Any],
+    transcript: Optional[Dict[str, Any]],
+    published: Optional[PublishRecord] = None,
+) -> Dict[str, Any]:
+    seo_title = str(clip_data.get("seo_title") or "").strip()
+    seo_description = str(clip_data.get("seo_description") or "").strip()
+    if published is not None:
+        if not seo_title and published.title:
+            seo_title = published.title.strip()
+        if not seo_description and published.description:
+            seo_description = published.description.strip()
+    if not seo_title or not seo_description:
+        excerpt = highlight_service.clip_transcript_excerpt(
+            transcript or {},
+            float(clip_data.get("start_time") or 0.0),
+            float(clip_data.get("end_time") or 0.0),
+        )
+        fallback_title, fallback_desc = highlight_service.synthesize_clip_seo(
+            str(clip_data.get("title") or ""),
+            str(clip_data.get("rationale") or ""),
+            excerpt,
+        )
+        seo_title = seo_title or fallback_title
+        seo_description = seo_description or fallback_desc
+    clip_data["seo_title"] = seo_title
+    clip_data["seo_description"] = seo_description
+    return clip_data
+
+
 @app.get("/api/projects/{project_id}")
 def get_project_endpoint(project_id: str) -> Dict[str, Any]:
     project = get_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Project not found."})
-    clips = [clip.model_dump(mode="json") for clip in list_clips(project_id)]
+    raw_clips = list_clips(project_id)
     payload = project.model_dump(mode="json")
+    transcript_obj: Optional[Dict[str, Any]] = None
     if payload.get("transcript_json"):
         try:
-            payload["transcript"] = json.loads(payload.pop("transcript_json"))
+            transcript_obj = json.loads(payload.pop("transcript_json"))
         except json.JSONDecodeError:
-            payload["transcript"] = None
+            transcript_obj = None
     else:
-        payload["transcript"] = None
-    payload["clips"] = clips
+        payload.pop("transcript_json", None)
+    payload["transcript"] = transcript_obj
+
+    published_by_clip: Dict[str, PublishRecord] = {}
+    clip_ids = [c.id for c in raw_clips]
+    if clip_ids:
+        with new_session() as session:
+            from sqlmodel import select
+            records = session.exec(
+                select(PublishRecord).where(PublishRecord.clip_id.in_(clip_ids)).order_by(PublishRecord.created_at.desc())
+            ).all()
+            for record in records:
+                published_by_clip.setdefault(record.clip_id, record)
+
+    payload["clips"] = [
+        _enrich_clip_seo(clip.model_dump(mode="json"), transcript_obj, published_by_clip.get(clip.id))
+        for clip in raw_clips
+    ]
     return payload
 
 
@@ -706,9 +778,21 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
 
     clip_rows = []
     for index, proposal in enumerate(proposals, start=1):
+        full_title = f"{index:02d} · {proposal['title']}"[:90]
+        seo_title = str(proposal.get("seo_title") or "").strip()
+        seo_description = str(proposal.get("seo_description") or "").strip()
+        if not seo_title or not seo_description:
+            excerpt = highlight_service.clip_transcript_excerpt(
+                transcript, float(proposal["start_time"]), float(proposal["end_time"])
+            )
+            fallback_title, fallback_desc = highlight_service.synthesize_clip_seo(
+                full_title, str(proposal.get("rationale") or ""), excerpt
+            )
+            seo_title = seo_title or fallback_title
+            seo_description = seo_description or fallback_desc
         clip = create_clip(
             project_id=project_id,
-            title=f"{index:02d} · {proposal['title']}"[:90],
+            title=full_title,
             start_time=proposal["start_time"],
             end_time=proposal["end_time"],
             hook_score=proposal["hook_score"],
@@ -718,6 +802,8 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
             ),
             layout_type=proposal["layout_type"],
             output_format=project.output_format,
+            seo_title=seo_title,
+            seo_description=seo_description,
             status="queued",
         )
         clip_rows.append(clip)
@@ -758,6 +844,7 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
     full_video_fallback: Optional[str] = None
     full_fallback_attempted = False
     completed_count = 0
+    reserved_output_paths: set[str] = set()
     batch_lock = threading.Lock()
     fallback_lock = threading.Lock()
 
@@ -961,7 +1048,14 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
                     clip_dir / "empty.ass", output_size=output_size
                 )
 
-            output_path = config.output_dir() / project_id / f"{clip.id}.mp4"
+            with batch_lock:
+                output_path = video_renderer.resolve_clip_output_path(
+                    config.output_dir() / project_id,
+                    clip.title,
+                    clip.id,
+                    existing_path=clip.video_path,
+                    reserved_paths=reserved_output_paths,
+                )
             render_started = time.perf_counter()
             try:
                 video_renderer.render_clip(
@@ -1315,7 +1409,12 @@ def run_render_only(job: Job, clip_id: str, options: Dict[str, Any]) -> Dict[str
         clip_dir / "karaoke.ass", style=style, font=font,
         output_size=output_size,
     )
-    output_path = config.output_dir() / clip.project_id / f"{clip.id}.mp4"
+    output_path = video_renderer.resolve_clip_output_path(
+        config.output_dir() / clip.project_id,
+        clip.title,
+        clip.id,
+        existing_path=clip.video_path,
+    )
     video_renderer.render_clip(
         source_path, output_path, plan, ass_path=ass_path,
         clip_start=render_start, clip_duration=clip.end_time - clip.start_time,
@@ -1488,8 +1587,8 @@ def publish(payload: PublishRequest) -> Dict[str, Any]:
             clip_id=clip.id,
             video_path=Path(clip.video_path),
             thumb_path=thumb or Path(clip.video_path),
-            title=payload.title or clip.title,
-            description=payload.description or clip.rationale or "AI-generated short",
+            title=payload.title or clip.seo_title or clip.title,
+            description=payload.description or clip.seo_description or clip.rationale or "AI-generated short",
             duration_seconds=clip.end_time - clip.start_time,
         )
     except cloud_storage_service.PublishError as exc:
@@ -1502,7 +1601,8 @@ def publish(payload: PublishRequest) -> Dict[str, Any]:
         thumb_url=urls["thumb_url"],
         page_url=urls["page_url"],
         html=urls["html"],
-        title=payload.title or clip.title,
+        title=payload.title or clip.seo_title or clip.title,
+        description=payload.description or clip.seo_description or clip.rationale or "AI-generated short",
     )
     with new_session() as session:
         session.add(record)
@@ -1617,6 +1717,71 @@ def stream_clip(clip_id: str, request: Request):
     if clip is None or not clip.video_path or not Path(clip.video_path).is_file():
         raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Clip media not found."})
     return _range_response(Path(clip.video_path), request, "video/mp4")
+
+
+@app.get("/api/clips/{clip_id}/download")
+def download_clip(clip_id: str):
+    from fastapi.responses import FileResponse
+
+    clip = get_clip(clip_id)
+    if clip is None or not clip.video_path or not Path(clip.video_path).is_file():
+        raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Clip media not found."})
+    src = Path(clip.video_path)
+    filename = video_renderer.sanitize_clip_filename(clip.title, fallback=src.stem)
+    ascii_stem = Path(filename).stem.encode("ascii", "ignore").decode("ascii").strip(" .") or f"clip_{clip.id[:8]}"
+    ascii_name = f"{ascii_stem}.mp4"
+    return FileResponse(
+        src,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+        },
+    )
+
+
+@app.post("/api/clips/{clip_id}/save", dependencies=[Depends(require_license)])
+def save_clip_copy(clip_id: str, payload: ClipSaveRequest) -> Dict[str, Any]:
+    clip = get_clip(clip_id)
+    if clip is None or not clip.video_path or not Path(clip.video_path).is_file():
+        raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Clip media not found."})
+    src = Path(clip.video_path)
+    raw_dest = payload.destination.strip()
+    if not raw_dest:
+        raise HTTPException(status_code=400, detail={"error": "INVALID_DESTINATION", "message": "Choose a destination path."})
+    dest = Path(raw_dest).expanduser()
+    filename = video_renderer.sanitize_clip_filename(clip.title, fallback=f"clip_{clip.id[:8]}")
+    if dest.exists() and dest.is_dir():
+        dest = dest / filename
+    elif not dest.suffix:
+        dest = dest.with_suffix(".mp4")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.resolve() != src.resolve():
+            shutil.copy2(src, dest)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail={"error": "SAVE_FAILED", "message": f"Could not save short: {exc}"}) from exc
+    return {"saved_path": str(dest), "filename": dest.name}
+
+
+@app.post("/api/clips/{clip_id}/seo", dependencies=[Depends(require_license)])
+def refresh_clip_seo(clip_id: str) -> Dict[str, Any]:
+    clip = get_clip(clip_id)
+    if clip is None:
+        raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Clip not found."})
+    project = get_project(clip.project_id)
+    transcript_obj: Optional[Dict[str, Any]] = None
+    if project and project.transcript_json:
+        try:
+            transcript_obj = json.loads(project.transcript_json)
+        except json.JSONDecodeError:
+            transcript_obj = None
+    excerpt = highlight_service.clip_transcript_excerpt(transcript_obj or {}, clip.start_time, clip.end_time)
+    seo_title, seo_description = highlight_service.generate_clip_seo(
+        clip.title, clip.rationale, excerpt
+    )
+    update_clip(clip_id, seo_title=seo_title, seo_description=seo_description)
+    updated = get_clip(clip_id)
+    return _enrich_clip_seo(updated.model_dump(mode="json") if updated else clip.model_dump(mode="json"), transcript_obj)
 
 
 @app.get("/api/clips/{clip_id}/thumb")

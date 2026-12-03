@@ -795,3 +795,60 @@ def extract_audio_full(video_path: str, out_path: Path, sample_rate: int = 48000
     if completed.returncode != 0 or not out_path.exists():
         raise RenderError(f"Audio extraction failed: {completed.stderr.strip()[:300]}")
     return out_path
+
+
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_RESERVED_WINDOWS_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_clip_filename(title: str, fallback: str = "clip") -> str:
+    """Return a Windows-safe MP4 filename derived from the clip title."""
+    cleaned = _INVALID_FILENAME_CHARS.sub(" ", str(title or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = (
+            re.sub(r"\s+", " ", _INVALID_FILENAME_CHARS.sub("_", str(fallback or "clip"))).strip(" .")
+            or "clip"
+        )
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip(" .") or "clip"
+    if cleaned.upper() in _RESERVED_WINDOWS_NAMES:
+        cleaned = f"{cleaned}_clip"
+    return f"{cleaned}.mp4"
+
+
+def resolve_clip_output_path(
+    output_dir: Path,
+    title: str,
+    clip_id: str,
+    existing_path: Optional[str] = None,
+    reserved_paths: Optional[set] = None,
+) -> Path:
+    """Resolve `<output_dir>/<title>.mp4`, avoiding collisions across clips."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = sanitize_clip_filename(title, fallback=f"clip_{clip_id[:8]}")
+    stem = Path(filename).stem
+    existing = Path(existing_path) if existing_path else None
+    existing_resolved = existing.resolve() if existing else None
+
+    for counter in range(1, 1000):
+        candidate_name = filename if counter == 1 else f"{stem} ({counter}).mp4"
+        candidate = output_dir / candidate_name
+        resolved = candidate.resolve()
+        key = str(resolved).lower()
+        if reserved_paths is not None and key in reserved_paths:
+            continue
+        if candidate.exists() and (existing_resolved is None or resolved != existing_resolved):
+            continue
+        if reserved_paths is not None:
+            reserved_paths.add(key)
+        return candidate
+
+    fallback = output_dir / f"{stem}_{clip_id[:8]}.mp4"
+    if reserved_paths is not None:
+        reserved_paths.add(str(fallback.resolve()).lower())
+    return fallback
