@@ -1,6 +1,183 @@
 export type ViewId = "clipper" | "studio" | "dubbing" | "gallery" | "history";
 export type OutputFormat = "9:16" | "1:1" | "16:9";
 
+export type CropMode = "auto" | "center" | "gaming_top_facecam" | "gaming_bottom_facecam";
+export type RegionFit = "cover" | "contain_blur" | "contain_black" | "stretch";
+
+export interface NormalizedRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fit: RegionFit;
+}
+
+export interface CropConfig {
+  mode: CropMode;
+  center: NormalizedRegion;
+  facecam: NormalizedRegion;
+  gameplay: NormalizedRegion;
+  split_ratio: number;
+  facecam_position: "top" | "bottom";
+}
+
+export type CaptionPresetId = "mrbeast" | "hormozi" | "cyan_pop" | "gaming_neon" | "minimal_pill" | "custom";
+export type CaptionPositionPreset = "lower_third" | "center" | "seam" | "top" | "custom";
+
+export interface CaptionConfig {
+  enabled: boolean;
+  preset: CaptionPresetId;
+  font: string;
+  font_size: number;
+  base_color: string;
+  highlight_color: string;
+  outline_color: string;
+  outline_width: number;
+  box_enabled: boolean;
+  box_color: string;
+  box_opacity: number;
+  uppercase: boolean;
+  words_per_line: number;
+  active_scale: number;
+  position_preset: CaptionPositionPreset;
+  y_pct: number | null;
+}
+
+export const DEFAULT_CROP_CONFIG: CropConfig = {
+  mode: "auto",
+  center: { x: 0.0, y: 0.0, w: 1.0, h: 1.0, fit: "cover" },
+  facecam: { x: 0.02, y: 0.62, w: 0.28, h: 0.34, fit: "cover" },
+  gameplay: { x: 0.0, y: 0.0, w: 1.0, h: 1.0, fit: "contain_blur" },
+  split_ratio: 0.5,
+  facecam_position: "top",
+};
+
+export const CAPTION_FONT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "Impact", label: "Impact (Classic)" },
+  { value: "Montserrat Black", label: "Montserrat Black" },
+  { value: "Anton", label: "Anton Bold" },
+  { value: "Poppins ExtraBold", label: "Poppins ExtraBold" },
+  { value: "Bangers", label: "Bangers (Gaming)" },
+  { value: "Inter Bold", label: "Inter Bold (Clean)" },
+];
+
+export interface CaptionPresetMeta {
+  id: Exclude<CaptionPresetId, "custom">;
+  label: string;
+  badge: string;
+  config: Omit<CaptionConfig, "enabled" | "position_preset" | "y_pct">;
+}
+
+export const CAPTION_PRESETS: CaptionPresetMeta[] = [
+  {
+    id: "mrbeast",
+    label: "MrBeast Pop",
+    badge: "Viral Yellow",
+    config: {
+      preset: "mrbeast",
+      font: "Montserrat Black",
+      font_size: 78,
+      base_color: "#FFFFFF",
+      highlight_color: "#FFD700",
+      outline_color: "#000000",
+      outline_width: 3.5,
+      box_enabled: false,
+      box_color: "#000000",
+      box_opacity: 0.65,
+      uppercase: true,
+      words_per_line: 3,
+      active_scale: 114,
+    },
+  },
+  {
+    id: "hormozi",
+    label: "Hormozi Neon",
+    badge: "2-Word Green",
+    config: {
+      preset: "hormozi",
+      font: "Montserrat Black",
+      font_size: 82,
+      base_color: "#FFFFFF",
+      highlight_color: "#39FF14",
+      outline_color: "#000000",
+      outline_width: 4.0,
+      box_enabled: false,
+      box_color: "#000000",
+      box_opacity: 0.65,
+      uppercase: true,
+      words_per_line: 2,
+      active_scale: 116,
+    },
+  },
+  {
+    id: "cyan_pop",
+    label: "Shorts Cyan",
+    badge: "Electric Cyan",
+    config: {
+      preset: "cyan_pop",
+      font: "Poppins ExtraBold",
+      font_size: 74,
+      base_color: "#FFFFFF",
+      highlight_color: "#00E5FF",
+      outline_color: "#0A0A0C",
+      outline_width: 3.5,
+      box_enabled: false,
+      box_color: "#000000",
+      box_opacity: 0.6,
+      uppercase: false,
+      words_per_line: 3,
+      active_scale: 112,
+    },
+  },
+  {
+    id: "gaming_neon",
+    label: "Gaming Esports",
+    badge: "Neon Red",
+    config: {
+      preset: "gaming_neon",
+      font: "Bangers",
+      font_size: 86,
+      base_color: "#FFFFFF",
+      highlight_color: "#FF2E54",
+      outline_color: "#000000",
+      outline_width: 4.5,
+      box_enabled: false,
+      box_color: "#000000",
+      box_opacity: 0.65,
+      uppercase: true,
+      words_per_line: 3,
+      active_scale: 115,
+    },
+  },
+  {
+    id: "minimal_pill",
+    label: "Dark Pill",
+    badge: "Clean Box",
+    config: {
+      preset: "minimal_pill",
+      font: "Inter Bold",
+      font_size: 62,
+      base_color: "#FFFFFF",
+      highlight_color: "#FFD700",
+      outline_color: "#111114",
+      outline_width: 2.0,
+      box_enabled: true,
+      box_color: "#000000",
+      box_opacity: 0.72,
+      uppercase: false,
+      words_per_line: 4,
+      active_scale: 108,
+    },
+  },
+];
+
+export const DEFAULT_CAPTION_CONFIG: CaptionConfig = {
+  enabled: true,
+  ...CAPTION_PRESETS[0].config,
+  position_preset: "lower_third",
+  y_pct: null,
+};
+
 export interface WordTimestamp {
   word: string;
   start: number;
@@ -17,7 +194,7 @@ export interface Clip {
   hook_score: number;
   rationale: string;
   detection_provider: string;
-  layout_type: "solo" | "split";
+  layout_type: "solo" | "split" | "center" | "gaming_split";
   output_format: OutputFormat;
   status: "queued" | "tracking" | "rendering" | "ready" | "error";
   video_path: string;

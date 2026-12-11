@@ -1,5 +1,16 @@
 import { create } from "zustand";
-import type { Clip, JobEvent, OutputFormat, StageName, StageStatus, ViewId } from "../types";
+import {
+  DEFAULT_CAPTION_CONFIG,
+  DEFAULT_CROP_CONFIG,
+  type CaptionConfig,
+  type Clip,
+  type CropConfig,
+  type JobEvent,
+  type OutputFormat,
+  type StageName,
+  type StageStatus,
+  type ViewId,
+} from "../types";
 import { subscribeJob } from "../lib/api";
 
 export interface JobProgress {
@@ -37,6 +48,11 @@ interface AppState {
   activeJobs: Record<string, JobProgress>;
   resultVideos: ResultVideo[];
   publishClipId: string | null;
+  advancedFramingEnabled: boolean;
+  draftSource: { type: "file" | "url"; value: string } | null;
+  draftCropConfig: CropConfig;
+  draftCaptionConfig: CaptionConfig;
+  editingClipId: string | null;
 
   setView: (view: ViewId) => void;
   setSettingsOpen: (open: boolean) => void;
@@ -48,6 +64,11 @@ interface AppState {
   setClips: (clips: Clip[]) => void;
   upsertClip: (clip: Clip) => void;
   setPublishClipId: (clipId: string | null) => void;
+  setAdvancedFramingEnabled: (enabled: boolean) => void;
+  setDraftSource: (source: { type: "file" | "url"; value: string } | null) => void;
+  setDraftCropConfig: (updater: CropConfig | ((prev: CropConfig) => CropConfig)) => void;
+  setDraftCaptionConfig: (updater: CaptionConfig | ((prev: CaptionConfig) => CaptionConfig)) => void;
+  setEditingClipId: (clipId: string | null) => void;
 
   watchJob: (jobId: string, kind: "pipeline" | "ugc" | "dubbing" | "render", projectId?: string) => void;
   dismissJob: (jobId: string) => void;
@@ -124,6 +145,11 @@ export const useAppStore = create<AppState>((set) => ({
   activeJobs: {},
   resultVideos: [],
   publishClipId: null,
+  advancedFramingEnabled: false,
+  draftSource: null,
+  draftCropConfig: DEFAULT_CROP_CONFIG,
+  draftCaptionConfig: DEFAULT_CAPTION_CONFIG,
+  editingClipId: null,
 
   setView: (view) => set({ activeView: view }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
@@ -136,6 +162,17 @@ export const useAppStore = create<AppState>((set) => ({
   upsertClip: (clip) =>
     set((state) => ({ clips: mergeClip(state.clips, clip) })),
   setPublishClipId: (clipId) => set({ publishClipId: clipId }),
+  setAdvancedFramingEnabled: (enabled) => set({ advancedFramingEnabled: enabled }),
+  setDraftSource: (source) => set({ draftSource: source }),
+  setDraftCropConfig: (updater) =>
+    set((state) => ({
+      draftCropConfig: typeof updater === "function" ? updater(state.draftCropConfig) : updater,
+    })),
+  setDraftCaptionConfig: (updater) =>
+    set((state) => ({
+      draftCaptionConfig: typeof updater === "function" ? updater(state.draftCaptionConfig) : updater,
+    })),
+  setEditingClipId: (clipId) => set({ editingClipId: clipId }),
 
   watchJob: (jobId, kind, projectId) => {
     set((state) => ({

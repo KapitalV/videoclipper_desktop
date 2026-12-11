@@ -11,6 +11,8 @@ import VideoPicker from "./components/clipper/VideoPicker";
 import LiveAnalysis from "./components/clipper/LiveAnalysis";
 import ClipCard from "./components/clipper/ClipCard";
 import ClipPreviewModal from "./components/clipper/ClipPreviewModal";
+import ClipStudioModal from "./components/clipper/ClipStudioModal";
+import { DemoStudioPanel } from "./components/clipper/DemoStudioPanel";
 import VoiceDubbingPanel from "./components/dubbing/VoiceDubbingPanel";
 import CloudPublisher from "./components/gallery/CloudPublisher";
 import HistoryView from "./components/history/HistoryView";
@@ -132,6 +134,13 @@ function ClipperView({ onOpen, onPublish }: { onOpen: (clip: Clip) => void; onPu
   const setCurrentSource = useAppStore((state) => state.setCurrentSource);
   const dismissJob = useAppStore((state) => state.dismissJob);
   const currentProjectId = useAppStore((state) => state.currentProjectId);
+  const advancedFramingEnabled = useAppStore((state) => state.advancedFramingEnabled);
+  const draftSource = useAppStore((state) => state.draftSource);
+  const draftCropConfig = useAppStore((state) => state.draftCropConfig);
+  const setDraftCropConfig = useAppStore((state) => state.setDraftCropConfig);
+  const draftCaptionConfig = useAppStore((state) => state.draftCaptionConfig);
+  const setDraftCaptionConfig = useAppStore((state) => state.setDraftCaptionConfig);
+  const currentOutputFormat = useAppStore((state) => state.currentOutputFormat);
 
   const pipelineJob = useMemo(() => {
     const pipelineJobs = Object.values(activeJobs).filter((job) => job.kind === "pipeline");
@@ -155,14 +164,29 @@ function ClipperView({ onOpen, onPublish }: { onOpen: (clip: Clip) => void; onPu
         <div className="min-h-0 overflow-y-auto border-b border-zinc-800 p-4 lg:border-b-0 lg:border-r">
           <VideoPicker />
         </div>
-        <div className="flex min-h-0 flex-col overflow-hidden bg-[#080c0b]">
-          <div className="shrink-0 border-b border-zinc-800 px-4 py-3">
-            <p className="text-xs font-medium text-zinc-300">Output shorts</p>
-            <p className="mt-0.5 text-[10px] text-zinc-600">Generated clips will fill these slots automatically.</p>
-          </div>
-          <div className="min-h-0 flex-1">
-            <ClipGrid clips={[]} onOpen={onOpen} onPublish={onPublish} columns={3} compact />
-          </div>
+        <div className="min-h-0 flex-1 overflow-y-auto bg-[#080c0b]">
+          {advancedFramingEnabled ? (
+            <div className="p-4">
+              <DemoStudioPanel
+                cropConfig={draftCropConfig}
+                captionConfig={draftCaptionConfig}
+                outputFormat={currentOutputFormat}
+                source={draftSource}
+                onChangeCrop={setDraftCropConfig}
+                onChangeCaption={setDraftCaptionConfig}
+              />
+            </div>
+          ) : (
+            <div className="flex h-full min-h-0 flex-col overflow-hidden">
+              <div className="shrink-0 border-b border-zinc-800 px-4 py-3">
+                <p className="text-xs font-medium text-zinc-300">Output shorts</p>
+                <p className="mt-0.5 text-[10px] text-zinc-600">Generated clips will fill these slots automatically.</p>
+              </div>
+              <div className="min-h-0 flex-1">
+                <ClipGrid clips={[]} onOpen={onOpen} onPublish={onPublish} columns={3} compact />
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -216,6 +240,8 @@ export default function App() {
   const setSettingsOpen = useAppStore((state) => state.setSettingsOpen);
   const publishClipId = useAppStore((state) => state.publishClipId);
   const setPublishClipId = useAppStore((state) => state.setPublishClipId);
+  const editingClipId = useAppStore((state) => state.editingClipId);
+  const setEditingClipId = useAppStore((state) => state.setEditingClipId);
   const clips = useAppStore((state) => state.clips);
   const refreshLicense = useLicenseStore((state) => state.refresh);
 
@@ -343,6 +369,10 @@ export default function App() {
 
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
         <ClipPreviewModal clip={previewClip} onClose={() => setPreviewClip(null)} />
+        <ClipStudioModal
+          clip={clips.find((clip) => clip.id === editingClipId) ?? null}
+          onClose={() => setEditingClipId(null)}
+        />
 
         {publishClipId && (
           <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 p-6" onClick={closePublish}>

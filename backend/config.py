@@ -249,6 +249,11 @@ def output_dir() -> Path:
     return base
 
 
+def fonts_dir() -> Path:
+    """Bundled open-licensed TTF fonts for ASS burn-in."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets" / "fonts"
+
+
 def resolve_project_dir(project_id: str) -> Path:
     d = WORK_DIR / project_id
     d.mkdir(parents=True, exist_ok=True)

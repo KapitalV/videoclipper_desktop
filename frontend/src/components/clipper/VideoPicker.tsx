@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, FileVideo, Link2, Loader2, Monitor, Smartphone, Square, Upload } from "lucide-react";
+import { Check, FileVideo, Link2, Loader2, Monitor, SlidersHorizontal, Smartphone, Square, Upload } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { ApiError, projectsApi } from "../../lib/api";
-import type { OutputFormat } from "../../types";
+import type { CropMode, OutputFormat } from "../../types";
 import { useAppStore } from "../../stores/useAppStore";
 
 const VIDEO_EXTENSIONS = ["mp4", "mov", "mkv", "webm", "avi", "m4v"];
@@ -21,6 +21,13 @@ const FORMAT_OPTIONS: Array<{
   { id: "9:16", label: "Shorts · Reels · TikTok", detail: "Vertical", resolution: "1080 × 1920", icon: Smartphone },
   { id: "1:1", label: "Feed posts", detail: "Square", resolution: "1080 × 1080", icon: Square },
   { id: "16:9", label: "YouTube · Landscape", detail: "Wide", resolution: "1920 × 1080", icon: Monitor },
+];
+
+const FRAMING_MODES: Array<{ id: CropMode; label: string; desc: string }> = [
+  { id: "auto", label: "Auto Face Track", desc: "AI follows speaking faces" },
+  { id: "center", label: "Center Alignment (No Facecam)", desc: "Focus strictly center, ignores corner cams" },
+  { id: "gaming_top_facecam", label: "Top Facecam + Gameplay", desc: "Webcam top half + zoomed-out 16:9 gameplay" },
+  { id: "gaming_bottom_facecam", label: "Bottom Facecam + Gameplay", desc: "Zoomed-out 16:9 gameplay + webcam bottom" },
 ];
 
 export default function VideoPicker() {
@@ -40,6 +47,22 @@ export default function VideoPicker() {
   const setCurrentOutputFormat = useAppStore((state) => state.setCurrentOutputFormat);
   const setClips = useAppStore((state) => state.setClips);
   const setView = useAppStore((state) => state.setView);
+  const advancedFramingEnabled = useAppStore((state) => state.advancedFramingEnabled);
+  const setAdvancedFramingEnabled = useAppStore((state) => state.setAdvancedFramingEnabled);
+  const setDraftSource = useAppStore((state) => state.setDraftSource);
+  const draftCropConfig = useAppStore((state) => state.draftCropConfig);
+  const setDraftCropConfig = useAppStore((state) => state.setDraftCropConfig);
+  const draftCaptionConfig = useAppStore((state) => state.draftCaptionConfig);
+  const setDraftCaptionConfig = useAppStore((state) => state.setDraftCaptionConfig);
+
+  useEffect(() => {
+    const val = tab === "url" ? urlValue.trim() : filePath;
+    setDraftSource(val ? { type: tab, value: val } : null);
+  }, [tab, urlValue, filePath, setDraftSource]);
+
+  useEffect(() => {
+    setCurrentOutputFormat(outputFormat);
+  }, [outputFormat, setCurrentOutputFormat]);
 
   useEffect(() => {
     let disposed = false;
@@ -130,6 +153,14 @@ export default function VideoPicker() {
         source_type: isUrl ? "url" : "file",
         source_value: value,
         output_format: outputFormat,
+        ...(advancedFramingEnabled
+          ? {
+              crop_config: draftCropConfig,
+              caption_config: draftCaptionConfig,
+              subtitle_font: draftCaptionConfig.font,
+              subtitle_style: draftCaptionConfig.position_preset,
+            }
+          : {}),
       });
       setCurrentProject(projectId);
       setCurrentSource({ type: isUrl ? "url" : "file", value });
@@ -152,6 +183,9 @@ export default function VideoPicker() {
     filePath,
     outputFormat,
     rightsConfirmed,
+    advancedFramingEnabled,
+    draftCropConfig,
+    draftCaptionConfig,
     watchJob,
     setCurrentProject,
     setCurrentSource,
@@ -268,6 +302,87 @@ export default function VideoPicker() {
               );
             })}
           </div>
+        </div>
+
+        {/* Advanced Framing & Trending Caption Studio */}
+        <div className="rounded-xl border border-zinc-800 bg-black/25 p-3">
+          <label className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium text-zinc-200">
+            <span className="inline-flex items-center gap-2">
+              <SlidersHorizontal className="h-4 w-4 text-emerald-400" />
+              Enable Advanced Option (Framing &amp; Caption Studio)
+            </span>
+            <input
+              type="checkbox"
+              checked={advancedFramingEnabled}
+              onChange={(event) => {
+                const enabled = event.target.checked;
+                setAdvancedFramingEnabled(enabled);
+                if (enabled && draftCropConfig.mode === "auto") {
+                  setDraftCropConfig((prev) => ({
+                    ...prev,
+                    mode: "gaming_top_facecam",
+                    facecam_position: "top",
+                  }));
+                  setDraftCaptionConfig((prev) =>
+                    prev.position_preset === "lower_third" && prev.y_pct === null
+                      ? { ...prev, position_preset: "seam", y_pct: draftCropConfig.split_ratio }
+                      : prev,
+                  );
+                }
+              }}
+              className="h-4 w-4 cursor-pointer accent-emerald-500"
+            />
+          </label>
+
+          {advancedFramingEnabled && (
+            <div className="mt-3 grid gap-1.5 sm:grid-cols-2" role="radiogroup" aria-label="Framing mode">
+              {FRAMING_MODES.map((mode) => {
+                const selected = draftCropConfig.mode === mode.id;
+                return (
+                  <label
+                    key={mode.id}
+                    className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
+                      selected
+                        ? "border-emerald-500 bg-emerald-950/35 text-zinc-100"
+                        : "border-zinc-800 bg-black/30 text-zinc-400 hover:border-zinc-700"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="framing-mode"
+                      value={mode.id}
+                      checked={selected}
+                      onChange={() => {
+                        setDraftCropConfig((prev) => ({
+                          ...prev,
+                          mode: mode.id,
+                          facecam_position: mode.id === "gaming_bottom_facecam" ? "bottom" : "top",
+                        }));
+                        if (mode.id.startsWith("gaming_")) {
+                          setDraftCaptionConfig((prev) =>
+                            prev.position_preset === "lower_third" && prev.y_pct === null
+                              ? { ...prev, position_preset: "seam", y_pct: draftCropConfig.split_ratio }
+                              : prev,
+                          );
+                        } else if (draftCaptionConfig.position_preset === "seam") {
+                          setDraftCaptionConfig((prev) => ({
+                            ...prev,
+                            position_preset: "lower_third",
+                            y_pct: null,
+                          }));
+                        }
+                      }}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium leading-tight">{mode.label}</span>
+                      <span className="mt-0.5 block text-[10px] leading-tight text-zinc-500">{mode.desc}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <label className="rights-confirmation">

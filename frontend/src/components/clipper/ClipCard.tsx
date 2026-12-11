@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, CloudUpload, Download, Loader2, Maximize2, RotateCcw, Sparkles } from "lucide-react";
+import { Check, CloudUpload, Download, Loader2, Maximize2, RotateCcw, SlidersHorizontal, Sparkles } from "lucide-react";
 import type { Clip } from "../../types";
 import { clipStreamUrl, clipThumbUrl, projectsApi, saveClipToUserLocation } from "../../lib/api";
 import { useAppStore } from "../../stores/useAppStore";
@@ -26,6 +26,7 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
   const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState("");
   const watchJob = useAppStore((state) => state.watchJob);
+  const setEditingClipId = useAppStore((state) => state.setEditingClipId);
   const isReady = clip.status === "ready" && Boolean(clip.video_path);
   // Once a playable URL has resolved, keep the media mounted even if a stale
   // replayed event arrives. This also preserves playback position and controls.
@@ -121,6 +122,16 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
               SPLIT
             </span>
           )}
+          {clip.layout_type === "gaming_split" && (
+            <span className="rounded-md bg-emerald-950/90 px-2 py-1 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-700/70">
+              GAMING
+            </span>
+          )}
+          {clip.layout_type === "center" && (
+            <span className="rounded-md bg-sky-950/90 px-2 py-1 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-700/70">
+              CENTER
+            </span>
+          )}
           <span className="rounded-md bg-black/75 px-2 py-1 font-mono text-[10px] text-emerald-300 ring-1 ring-emerald-900/70">
             {clip.output_format || "9:16"}
           </span>
@@ -170,6 +181,13 @@ export default function ClipCard({ clip, onOpen, onPublish, compact = false }: C
             disabled={!mediaReady}
           >
             <CloudUpload className="h-3.5 w-3.5" /> {!compact && "Publish"}
+          </button>
+          <button
+            className={`btn-secondary ${compact ? "!px-1 !py-1" : "!px-2 !py-1.5"}`}
+            title="Edit crop & captions in Studio"
+            onClick={() => setEditingClipId(clip.id)}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
           <button
             className={`btn-secondary ${compact ? "!px-1 !py-1" : "!px-2 !py-1.5"}`}

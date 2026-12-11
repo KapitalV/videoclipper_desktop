@@ -14,6 +14,7 @@ Responsibilities:
 """
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -529,7 +530,7 @@ def _solo_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, i
         crop,
         f"scale={out_size[0]}:{out_size[1]}:flags=bilinear",
         "setsar=1",
-        f"ass={ass_filename}",
+        f"ass={ass_filename}:fontsdir=fonts",
     ]
     return chain, out_size
 
@@ -583,13 +584,129 @@ def _split_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, 
         f"[b]{crop_for('b')},scale={out_w}:{half_h}:flags=bilinear[tb];",
         f"[ta]pad={out_w}:{out_h}:0:0:black[top];",
         f"[top][tb]overlay=0:{seam_y}[stacked];",
-        f"[stacked]setsar=1,ass={ass_filename}",
+        f"[stacked]setsar=1,ass={ass_filename}:fontsdir=fonts",
     ], (out_w, out_h)
 
 
+def _clamp_region_pixels(region: Dict, source_w: float, source_h: float) -> Tuple[int, int, int, int]:
+    """Clamp normalized {x, y, w, h} coordinates to even source pixel bounds."""
+    sw = max(16, int(round(source_w)))
+    sh = max(16, int(round(source_h)))
+    nw = max(0.04, min(1.0, float((region or {}).get("w", 1.0))))
+    nh = max(0.04, min(1.0, float((region or {}).get("h", 1.0))))
+    nx = max(0.0, min(1.0 - nw, float((region or {}).get("x", 0.0))))
+    ny = max(0.0, min(1.0 - nh, float((region or {}).get("y", 0.0))))
+
+    cw = max(16, min(sw, int(round(nw * sw))))
+    ch = max(16, min(sh, int(round(nh * sh))))
+    cw -= cw % 2
+    ch -= ch % 2
+    cw = max(16, cw)
+    ch = max(16, ch)
+
+    cx = max(0, min(sw - cw, int(round(nx * sw))))
+    cy = max(0, min(sh - ch, int(round(ny * sh))))
+    cx -= cx % 2
+    cy -= cy % 2
+    return cx, cy, cw, ch
+
+
+def _build_zone_filter_parts(
+    in_label: str,
+    tag: str,
+    out_label: str,
+    region: Dict,
+    source_w: float,
+    source_h: float,
+    zone_w: int,
+    zone_h: int,
+) -> List[str]:
+    """Build crop + resize filter segments for one region with cover/contain/stretch fit."""
+    cx, cy, cw, ch = _clamp_region_pixels(region, source_w, source_h)
+    fit = str((region or {}).get("fit", "cover") or "cover").lower()
+    crop_expr = f"crop={cw}:{ch}:{cx}:{cy}"
+
+    if fit == "stretch":
+        return [f"{in_label}{crop_expr},scale={zone_w}:{zone_h}:flags=bilinear,setsar=1{out_label};"]
+    if fit == "contain_black":
+        return [
+            f"{in_label}{crop_expr},"
+            f"scale={zone_w}:{zone_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+            f"pad={zone_w}:{zone_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{out_label};"
+        ]
+    if fit == "contain_blur":
+        return [
+            f"{in_label}{crop_expr},split=2[{tag}_bgin][{tag}_fgin];",
+            f"[{tag}_bgin]scale={zone_w}:{zone_h}:force_original_aspect_ratio=increase:flags=bilinear,"
+            f"crop={zone_w}:{zone_h},gblur=sigma=24,setsar=1[{tag}_bg];",
+            f"[{tag}_fgin]scale={zone_w}:{zone_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+            f"setsar=1[{tag}_fg];",
+            f"[{tag}_bg][{tag}_fg]overlay=(W-w)/2:(H-h)/2,setsar=1{out_label};",
+        ]
+    return [
+        f"{in_label}{crop_expr},"
+        f"scale={zone_w}:{zone_h}:force_original_aspect_ratio=increase:flags=bilinear,"
+        f"crop={zone_w}:{zone_h},setsar=1{out_label};"
+    ]
+
+
+def _gaming_split_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, int]]:
+    """Stack two customizable crop zones (facecam + zoomed-out 16:9 gameplay)."""
+    source_w = float(plan["source"]["w"])
+    source_h = float(plan["source"]["h"])
+    out_w, out_h = config_render_size(plan)
+    gaming = plan.get("gaming") or {}
+    split_ratio = max(0.25, min(0.75, float(gaming.get("split_ratio", 0.5))))
+    top_h = int(round(out_h * split_ratio))
+    top_h = max(64, min(out_h - 64, top_h - (top_h % 2)))
+    bottom_h = out_h - top_h
+    bottom_h -= bottom_h % 2
+    if top_h + bottom_h < out_h:
+        top_h += out_h - (top_h + bottom_h)
+
+    facecam_region = gaming.get("facecam") or {"x": 0.02, "y": 0.62, "w": 0.28, "h": 0.34, "fit": "cover"}
+    gameplay_region = gaming.get("gameplay") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "fit": "contain_blur"}
+    facecam_pos = str(gaming.get("facecam_position", "top") or "top").lower()
+    if facecam_pos == "bottom":
+        top_region, bottom_region = gameplay_region, facecam_region
+    else:
+        top_region, bottom_region = facecam_region, gameplay_region
+
+    parts: List[str] = ["[0:v]split=2[gs_top_src][gs_bot_src];"]
+    parts.extend(
+        _build_zone_filter_parts("[gs_top_src]", "topz", "[gs_top]", top_region, source_w, source_h, out_w, top_h)
+    )
+    parts.extend(
+        _build_zone_filter_parts("[gs_bot_src]", "botz", "[gs_bot]", bottom_region, source_w, source_h, out_w, bottom_h)
+    )
+    parts.append("[gs_top][gs_bot]vstack=inputs=2[stacked];")
+    parts.append(f"[stacked]setsar=1,ass={ass_filename}:fontsdir=fonts")
+    return parts, (out_w, out_h)
+
+
+def _static_crop_filter(plan: Dict, ass_filename: str) -> Tuple[List[str], Tuple[int, int]]:
+    """Render one static normalized focus region with optional cover/contain/stretch fit."""
+    source_w = float(plan["source"]["w"])
+    source_h = float(plan["source"]["h"])
+    out_w, out_h = config_render_size(plan)
+    region = plan.get("region") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "fit": "cover"}
+    parts = _build_zone_filter_parts("[0:v]", "st", "[st_out]", region, source_w, source_h, out_w, out_h)
+    parts.append(f"[st_out]setsar=1,ass={ass_filename}:fontsdir=fonts")
+    return parts, (out_w, out_h)
+
+
 def build_filter_complex(plan: Dict, ass_filename: str) -> Tuple[str, Tuple[int, int]]:
-    """Dispatch to solo/split filtergraph and join into one string."""
-    if plan.get("layout") == "split":
+    """Dispatch to solo/split/gaming_split/static_crop filtergraph and join into one string."""
+    layout = plan.get("layout")
+    if layout == "gaming_split":
+        if not isinstance(plan.get("gaming"), dict):
+            raise RenderError("Invalid gaming_split crop plan: zone settings are missing.")
+        parts, size = _gaming_split_filter(plan, ass_filename)
+        return "".join(parts), size
+    if layout == "static_crop":
+        parts, size = _static_crop_filter(plan, ass_filename)
+        return "".join(parts), size
+    if layout == "split":
         split = plan.get("split")
         if not isinstance(split, dict) or not split.get("a") or not split.get("b"):
             raise RenderError("Invalid split crop plan: tracked speaker series are missing.")
@@ -721,6 +838,7 @@ def render_clip(
     reference the subtitle file by bare filename (avoids Windows `C\\:` escaping).
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    (ass_path.parent / "fonts").mkdir(parents=True, exist_ok=True)
     chosen_encoder = resolve_encoder(encoder)
     filter_complex, (_out_w, _out_h) = build_filter_complex(crop_plan, ass_path.name)
     start = max(0.0, float(clip_start))
@@ -775,6 +893,108 @@ def extract_thumbnail(
     if completed.returncode != 0 or not out_path.exists():
         raise RenderError(f"Thumbnail extraction failed: {completed.stderr.strip()[:300]}")
     return out_path
+
+
+def extract_preview_frame(source_type: str, source_value: str, at_seconds: float = 5.0) -> Dict:
+    """Grab one fast JPEG frame (as data URL) for live crop calibration in Demo Studio."""
+    at = max(0.0, float(at_seconds))
+    ffmpeg = ffmpeg_locator.ffmpeg()
+
+    if source_type == "file":
+        path = Path(source_value)
+        if not path.is_file():
+            raise RenderError(f"Source file not found: {source_value}")
+        meta = probe_video(str(path))
+        duration = float(meta.get("duration") or 0.0)
+        seek_at = min(at, max(0.0, duration - 0.25)) if duration > 0.3 else 0.0
+        command = [
+            ffmpeg,
+            "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek_at:.3f}",
+            "-i", str(path),
+            "-frames:v", "1",
+            "-vf", "scale='min(960,iw)':-2",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4",
+            "pipe:1",
+        ]
+        completed = subprocess.run(
+            command, capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW
+        )
+        if completed.returncode != 0 or not completed.stdout:
+            detail = (completed.stderr or b"").decode("utf-8", "ignore").strip()[:240]
+            raise RenderError(f"Could not extract preview frame: {detail}")
+        b64 = base64.b64encode(completed.stdout).decode("ascii")
+        return {
+            "image_data_url": f"data:image/jpeg;base64,{b64}",
+            "width": int(meta["width"]),
+            "height": int(meta["height"]),
+            "duration": duration,
+        }
+
+    # URL source: resolve direct stream URL via cached yt-dlp and grab 1 frame (or thumbnail fallback).
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RenderError("yt-dlp is not available in this build.") from exc
+
+    options = {
+        **_yt_dlp_common_options(),
+        "format": "bv*[height<=720][ext=mp4]/b[height<=720]/b",
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = _extract_info_cached(ydl, source_value, download=False)
+    except Exception as exc:
+        raise RenderError(f"Could not inspect URL for preview: {exc}") from exc
+
+    width = int(info.get("width") or 1280)
+    height = int(info.get("height") or 720)
+    duration = float(info.get("duration") or 0.0)
+    seek_at = min(at, max(0.0, duration - 0.5)) if duration > 1.0 else at
+    stream_url = str(info.get("url") or "")
+    image_bytes: Optional[bytes] = None
+    if stream_url:
+        cmd = [
+            ffmpeg,
+            "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek_at:.3f}",
+            "-i", stream_url,
+            "-frames:v", "1",
+            "-vf", "scale='min(960,iw)':-2",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25, creationflags=CREATE_NO_WINDOW)
+            if proc.returncode == 0 and proc.stdout:
+                image_bytes = proc.stdout
+        except subprocess.TimeoutExpired:
+            image_bytes = None
+
+    if not image_bytes:
+        thumb_url = str(info.get("thumbnail") or "")
+        if thumb_url:
+            try:
+                import urllib.request
+
+                req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    image_bytes = resp.read()
+            except Exception:
+                image_bytes = None
+
+    if not image_bytes:
+        raise RenderError("Could not load preview frame from this URL.")
+
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    return {
+        "image_data_url": f"data:image/jpeg;base64,{b64}",
+        "width": width,
+        "height": height,
+        "duration": duration,
+    }
 
 
 def extract_audio_full(video_path: str, out_path: Path, sample_rate: int = 48000) -> Path:

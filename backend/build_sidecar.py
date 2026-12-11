@@ -117,6 +117,7 @@ PYINSTALLER_ARGS = [
     "--specpath", str(WORK_DIR),
     "--paths", str(BACKEND_DIR),
     "--add-data", str(BACKEND_DIR / "release-config.json") + os.pathsep + ".",
+    "--add-data", str(BACKEND_DIR / "assets" / "fonts") + os.pathsep + "assets/fonts",
     # Uvicorn server machinery (dynamic imports PyInstaller cannot see)
     "--collect-submodules", "uvicorn",
     "--collect-submodules", "anyio",

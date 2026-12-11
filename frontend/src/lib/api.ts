@@ -1,5 +1,7 @@
 import type {
+  CaptionConfig,
   Clip,
+  CropConfig,
   EngineSettings,
   JobEvent,
   LicenseState,
@@ -8,6 +10,7 @@ import type {
   PublishHistoryItem,
   PublishResult,
   UgcScript,
+  WordTimestamp,
 } from "../types";
 
 /**
@@ -151,7 +154,39 @@ export interface CreateProjectPayload {
   processing_mode?: "offline" | "fast_cloud";
   priority_clip_count?: number;
   output_format: OutputFormat;
+  crop_config?: CropConfig;
+  caption_config?: CaptionConfig;
 }
+
+export interface SourcePreviewResponse {
+  image_data_url: string;
+  width: number;
+  height: number;
+  duration: number;
+}
+
+export interface ClipCaptionsResponse {
+  clip_id: string;
+  source_type: "file" | "url";
+  source_value: string;
+  start_time: number;
+  end_time: number;
+  output_format: OutputFormat;
+  layout_type: Clip["layout_type"];
+  words: WordTimestamp[];
+  crop_config: CropConfig | null;
+  caption_config: CaptionConfig | null;
+}
+
+export const sourceApi = {
+  previewFrame: (payload: { source_type: "file" | "url"; source_value: string; at_seconds?: number }) =>
+    request<SourcePreviewResponse>("/api/source/preview-frame", jsonInit("POST", payload)),
+  detectFacecam: (imageDataUrl: string) =>
+    request<{ facecam: CropConfig["facecam"] | null }>(
+      "/api/source/detect-facecam",
+      jsonInit("POST", { image_data_url: imageDataUrl }),
+    ),
+};
 
 export const projectsApi = {
   create: (payload: CreateProjectPayload) =>
@@ -162,8 +197,19 @@ export const projectsApi = {
       `/api/projects/${projectId}`,
     ),
   remove: (projectId: string) => request<{ deleted: string }>(`/api/projects/${projectId}`, { method: "DELETE" }),
-  rerender: (clipId: string, options: { layout_type?: string; subtitle_style?: string; hw_encoder?: string }) =>
-    request<{ job_id: string; clip_id: string }>(`/api/clips/${clipId}/rerender`, jsonInit("POST", options)),
+  rerender: (
+    clipId: string,
+    options: {
+      layout_type?: string;
+      subtitle_style?: string;
+      subtitle_font?: string;
+      hw_encoder?: string;
+      crop_config?: CropConfig;
+      caption_config?: CaptionConfig;
+      custom_words?: WordTimestamp[];
+    },
+  ) => request<{ job_id: string; clip_id: string }>(`/api/clips/${clipId}/rerender`, jsonInit("POST", options)),
+  clipCaptions: (clipId: string) => request<ClipCaptionsResponse>(`/api/clips/${clipId}/captions`),
   saveClip: (clipId: string, destination: string) =>
     request<{ saved_path: string; filename: string }>(`/api/clips/${clipId}/save`, jsonInit("POST", { destination })),
   refreshSeo: (clipId: string) =>

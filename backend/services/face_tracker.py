@@ -502,3 +502,46 @@ def cleanup_detector() -> None:
             pass
     if hasattr(_detector_local, "face_detection"):
         delattr(_detector_local, "face_detection")
+
+
+def detect_facecam_box_from_data_url(image_data_url: str) -> Optional[Dict[str, Any]]:
+    """Detect a facecam webcam box from a JPEG data URL and return normalized {x, y, w, h}."""
+    raw = str(image_data_url or "")
+    if "," in raw:
+        raw = raw.split(",", 1)[1]
+    if not raw:
+        return None
+    try:
+        import base64
+        import cv2
+        import numpy as np
+
+        data = base64.b64decode(raw)
+        arr = np.frombuffer(data, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        boxes = _detect_mediapipe(frame)
+    except Exception:
+        return None
+    if not boxes:
+        return None
+
+    # Prefer faces in outer/corner regions or prominent face if only one
+    def _rank(box: Tuple[float, float, float, float]) -> float:
+        cx, cy, fw, fh = box
+        corner_bonus = 1.5 if (cx < 0.35 or cx > 0.65) and (cy < 0.35 or cy > 0.65) else 1.0
+        return fw * fh * corner_bonus
+
+    cx, cy, fw, fh = max(boxes, key=_rank)
+    w = max(0.18, min(0.48, fw * 2.5))
+    h = max(0.22, min(0.55, fh * 2.4))
+    x = max(0.0, min(1.0 - w, cx - w * 0.5))
+    y = max(0.0, min(1.0 - h, cy - h * 0.45))
+    return {
+        "x": round(x, 4),
+        "y": round(y, 4),
+        "w": round(w, 4),
+        "h": round(h, 4),
+        "fit": "cover",
+    }

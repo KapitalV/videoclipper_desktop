@@ -37,6 +37,8 @@ class Project(SQLModel, table=True):
     completed_at: Optional[datetime.datetime] = None
     language: str = ""
     transcript_json: str = ""  # {"words": [...], "segments": [...]}
+    crop_config_json: str = ""
+    caption_config_json: str = ""
     error: str = ""
     created_at: datetime.datetime = Field(default_factory=_utcnow)
 
@@ -57,6 +59,9 @@ class Clip(SQLModel, table=True):
     thumb_path: str = ""
     subtitle_path: str = ""
     crop_plan_json: str = ""
+    crop_config_json: str = ""
+    caption_config_json: str = ""
+    custom_words_json: str = ""
     seo_title: str = ""
     seo_description: str = ""
     error: str = ""
@@ -120,10 +125,15 @@ def init_db() -> None:
             "processing_seconds": "FLOAT NOT NULL DEFAULT 0",
             "processing_started_at": "DATETIME",
             "completed_at": "DATETIME",
+            "crop_config_json": "TEXT NOT NULL DEFAULT ''",
+            "caption_config_json": "TEXT NOT NULL DEFAULT ''",
         },
         "clip": {
             "output_format": "TEXT NOT NULL DEFAULT '9:16'",
             "detection_provider": "TEXT NOT NULL DEFAULT ''",
+            "crop_config_json": "TEXT NOT NULL DEFAULT ''",
+            "caption_config_json": "TEXT NOT NULL DEFAULT ''",
+            "custom_words_json": "TEXT NOT NULL DEFAULT ''",
             "seo_title": "TEXT NOT NULL DEFAULT ''",
             "seo_description": "TEXT NOT NULL DEFAULT ''",
         },

@@ -22,6 +22,19 @@ await build({
 });
 const result = spawnSync(process.execPath, ["--test", testFile], { stdio: "inherit" });
 process.exitCode = result.status ?? 1;
+const studioTestFile = path.join(output, "slide-focus-captions.test.cjs");
+await build({
+  entryPoints: [path.join(root, "tests/slide-focus-captions.test.tsx")],
+  outfile: studioTestFile,
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  define: { "import.meta.env.DEV": "true", "import.meta.env.VITE_ELECTRO_DEV_SERIAL": '"0"', "import.meta.env.BASE_URL": '"/"' },
+  logLevel: "warning",
+});
+const studioResult = spawnSync(process.execPath, ["--test", studioTestFile], { stdio: "inherit" });
+if (studioResult.status !== 0) process.exitCode = studioResult.status ?? 1;
 if (process.exitCode === 0) {
   for (const scenario of [
     { name: "dev-serial-on", dev: true, flag: "1", expected: true },

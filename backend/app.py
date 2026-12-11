@@ -327,6 +327,74 @@ def require_license() -> None:
 # ---------------------------------------------------------------------------
 
 
+class NormalizedRegion(BaseModel):
+    x: float = Field(default=0.0, ge=0.0, le=1.0)
+    y: float = Field(default=0.0, ge=0.0, le=1.0)
+    w: float = Field(default=1.0, ge=0.04, le=1.0)
+    h: float = Field(default=1.0, ge=0.04, le=1.0)
+    fit: str = Field(default="cover", pattern=r"^(cover|contain_blur|contain_black|stretch)$")
+
+
+class CropConfig(BaseModel):
+    mode: str = Field(
+        default="auto",
+        pattern=r"^(auto|center|gaming_top_facecam|gaming_bottom_facecam)$",
+    )
+    center: NormalizedRegion = Field(
+        default_factory=lambda: NormalizedRegion(x=0.0, y=0.0, w=1.0, h=1.0, fit="cover")
+    )
+    facecam: NormalizedRegion = Field(
+        default_factory=lambda: NormalizedRegion(x=0.02, y=0.62, w=0.28, h=0.34, fit="cover")
+    )
+    gameplay: NormalizedRegion = Field(
+        default_factory=lambda: NormalizedRegion(x=0.0, y=0.0, w=1.0, h=1.0, fit="contain_blur")
+    )
+    split_ratio: float = Field(default=0.5, ge=0.25, le=0.75)
+    facecam_position: str = Field(default="top", pattern=r"^(top|bottom)$")
+
+
+class CaptionConfig(BaseModel):
+    enabled: bool = True
+    preset: str = Field(
+        default="mrbeast",
+        pattern=r"^(mrbeast|hormozi|cyan_pop|gaming_neon|minimal_pill|custom)$",
+    )
+    font: str = "Impact"
+    font_size: int = Field(default=75, ge=28, le=140)
+    base_color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_color: str = Field(default="#FFD700", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline_width: float = Field(default=3.0, ge=0.0, le=8.0)
+    box_enabled: bool = False
+    box_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
+    box_opacity: float = Field(default=0.65, ge=0.0, le=1.0)
+    uppercase: bool = False
+    words_per_line: int = Field(default=4, ge=1, le=6)
+    active_scale: int = Field(default=112, ge=100, le=140)
+    position_preset: str = Field(
+        default="lower_third",
+        pattern=r"^(lower_third|center|seam|top|custom)$",
+    )
+    y_pct: Optional[float] = Field(default=None, ge=0.05, le=0.95)
+
+
+class CaptionWordItem(BaseModel):
+    word: str = Field(min_length=1)
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    probability: float = 1.0
+
+
+class SourcePreviewRequest(BaseModel):
+    source_type: str = Field(default="file", pattern=r"^(file|url)$")
+    source_value: str = Field(min_length=1)
+    at_seconds: float = Field(default=5.0, ge=0.0)
+
+
+class DetectFacecamRequest(BaseModel):
+    image_data_url: str = Field(min_length=1)
+
+
 class LicenseActivateRequest(BaseModel):
     license_key: str = Field(min_length=1)
 
@@ -341,12 +409,18 @@ class ProjectCreateRequest(BaseModel):
     processing_mode: str = ""
     priority_clip_count: Optional[int] = Field(default=None, ge=1, le=12)
     output_format: str = Field(default="9:16", pattern=r"^(9:16|1:1|16:9)$")
+    crop_config: Optional[CropConfig] = None
+    caption_config: Optional[CaptionConfig] = None
 
 
 class RerenderRequest(BaseModel):
-    layout_type: Optional[str] = None      # solo | split
-    subtitle_style: Optional[str] = None   # lower_third | center
+    layout_type: Optional[str] = None      # solo | split | gaming_split
+    subtitle_style: Optional[str] = None   # lower_third | center | seam | top
+    subtitle_font: Optional[str] = None
     hw_encoder: Optional[str] = None
+    crop_config: Optional[CropConfig] = None
+    caption_config: Optional[CaptionConfig] = None
+    custom_words: Optional[List[CaptionWordItem]] = None
 
 
 class UGCAvatarRequest(BaseModel):
@@ -520,6 +594,12 @@ def create_project_endpoint(payload: ProjectCreateRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=422, detail={"error": "FILE_NOT_FOUND", "message": f"File not found: {source_value}"})
 
     output_width, output_height = OUTPUT_FORMAT_SIZES[payload.output_format]
+    crop_config_json = (
+        payload.crop_config.model_dump_json() if payload.crop_config is not None else ""
+    )
+    caption_config_json = (
+        payload.caption_config.model_dump_json() if payload.caption_config is not None else ""
+    )
     project = create_project(
         title=payload.title or Path(source_value).stem or "Untitled",
         source_type=payload.source_type,
@@ -528,6 +608,8 @@ def create_project_endpoint(payload: ProjectCreateRequest) -> Dict[str, Any]:
         output_format=payload.output_format,
         output_width=output_width,
         output_height=output_height,
+        crop_config_json=crop_config_json,
+        caption_config_json=caption_config_json,
         processing_started_at=datetime.datetime.now(datetime.timezone.utc),
     )
     job = run_job("pipeline", run_ingest_pipeline, project.id, payload)
@@ -655,6 +737,19 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
     processing_mode = (
         options.processing_mode or config.get_setting("processing_mode", "offline") or "offline"
     ).strip().lower()
+    crop_cfg_dict = (
+        options.crop_config.model_dump()
+        if options.crop_config is not None
+        else _parse_json_dict(project.crop_config_json)
+    )
+    caption_cfg_dict = (
+        options.caption_config.model_dump()
+        if options.caption_config is not None
+        else _parse_json_dict(project.caption_config_json)
+    )
+    crop_mode = str((crop_cfg_dict or {}).get("mode") or "auto")
+    effective_crop_cfg_json = json.dumps(crop_cfg_dict) if crop_cfg_dict else ""
+    effective_caption_cfg_json = json.dumps(caption_cfg_dict) if caption_cfg_dict else ""
     output_size = (int(project.output_width), int(project.output_height))
     target_aspect = output_size[0] / max(1, output_size[1])
     targeted_url = project.source_type == "url" and processing_mode == "fast_cloud"
@@ -790,6 +885,11 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
             )
             seo_title = seo_title or fallback_title
             seo_description = seo_description or fallback_desc
+        clip_layout = (
+            "gaming_split"
+            if crop_mode in ("gaming_top_facecam", "gaming_bottom_facecam")
+            else ("center" if crop_mode == "center" else proposal["layout_type"])
+        )
         clip = create_clip(
             project_id=project_id,
             title=full_title,
@@ -800,8 +900,10 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
             detection_provider=str(
                 proposal.get("detection_provider") or detection_provider
             ),
-            layout_type=proposal["layout_type"],
+            layout_type=clip_layout,
             output_format=project.output_format,
+            crop_config_json=effective_crop_cfg_json,
+            caption_config_json=effective_caption_cfg_json,
             seo_title=seo_title,
             seo_description=seo_description,
             status="queued",
@@ -985,44 +1087,67 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
             update_clip(clip.id, status="tracking")
             with batch_lock:
                 metrics = snapshot_metrics()
-            emit_stage(
-                job,
-                "tracking",
-                "running",
-                clip_base + clip_span * 0.2,
-                f"Tracking faces for '{clip.title}'",
-                **metrics,
-            )
-            tracking_started = time.perf_counter()
-            try:
-                plan = face_tracker.track_clip(
-                    track_source,
-                    track_start,
-                    track_end,
-                    progress_cb=lambda msg, frac, base=clip_base, span=clip_span: stage_progress(
-                        job, "tracking", msg, frac, base + span * 0.2, span * 0.25
-                    ),
+            if crop_mode in ("center", "gaming_top_facecam", "gaming_bottom_facecam") and crop_cfg_dict:
+                mode_label = (
+                    "Applying center alignment (no facecam)"
+                    if crop_mode == "center"
+                    else "Applying Gaming Split framing"
                 )
-            except Exception as exc:  # tracker failure -> static centered crop
-                plan = _fallback_crop_plan(
-                    track_source, track_start, track_end, target_aspect=target_aspect
-                )
-                with batch_lock:
-                    metrics = snapshot_metrics()
                 emit_stage(
                     job,
                     "tracking",
                     "running",
-                    clip_base + clip_span * 0.4,
-                    f"Face tracking unavailable ({exc}); using centered crop",
+                    clip_base + clip_span * 0.25,
+                    f"{mode_label} for '{clip.title}'",
                     **metrics,
                 )
-            finally:
-                with batch_lock:
-                    add_timing("tracking", tracking_started)
+                plan = _build_custom_crop_plan(
+                    crop_cfg_dict,
+                    track_source,
+                    track_start,
+                    track_end,
+                    target_aspect=target_aspect,
+                    output_size=output_size,
+                )
+            else:
+                emit_stage(
+                    job,
+                    "tracking",
+                    "running",
+                    clip_base + clip_span * 0.2,
+                    f"Tracking faces for '{clip.title}'",
+                    **metrics,
+                )
+                tracking_started = time.perf_counter()
+                try:
+                    plan = face_tracker.track_clip(
+                        track_source,
+                        track_start,
+                        track_end,
+                        progress_cb=lambda msg, frac, base=clip_base, span=clip_span: stage_progress(
+                            job, "tracking", msg, frac, base + span * 0.2, span * 0.25
+                        ),
+                    )
+                except Exception as exc:  # tracker failure -> static centered crop
+                    plan = _fallback_crop_plan(
+                        track_source, track_start, track_end, target_aspect=target_aspect
+                    )
+                    with batch_lock:
+                        metrics = snapshot_metrics()
+                    emit_stage(
+                        job,
+                        "tracking",
+                        "running",
+                        clip_base + clip_span * 0.4,
+                        f"Face tracking unavailable ({exc}); using centered crop",
+                        **metrics,
+                    )
+                finally:
+                    with batch_lock:
+                        add_timing("tracking", tracking_started)
 
-            plan = _select_crop_plan_layout(plan, clip.layout_type)
-            plan = _retarget_crop_plan(plan, target_aspect, output_size)
+                plan = _select_crop_plan_layout(plan, clip.layout_type)
+                plan = _retarget_crop_plan(plan, target_aspect, output_size)
             plan["output"] = {
                 "format": project.output_format,
                 "width": output_size[0],
@@ -1031,13 +1156,17 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
             update_clip(clip.id, crop_plan_json=json.dumps(plan), status="rendering")
 
             clip_duration = clip.end_time - clip.start_time
+            effective_sub_style = (
+                "seam" if crop_mode.startswith("gaming_") and not options.subtitle_style else subtitle_style
+            )
             try:
                 ass_path = subtitle_service.build_ass(
                     subtitle_service.clip_words(words, clip.start_time, clip.end_time),
                     clip_dir / "karaoke.ass",
-                    style=subtitle_style,
+                    style=effective_sub_style,
                     font=subtitle_font,
                     output_size=output_size,
+                    caption_config=caption_cfg_dict,
                 )
             except ValueError as exc:
                 emit_stage(
@@ -1186,13 +1315,83 @@ def run_ingest_pipeline(job: Job, project_id: str, options: ProjectCreateRequest
     }
 
 
+def _parse_json_dict(raw: str) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _build_custom_crop_plan(
+    crop_cfg: Dict[str, Any],
+    source_path: str,
+    start: float,
+    end: float,
+    *,
+    target_aspect: float,
+    output_size: tuple[int, int],
+) -> Dict[str, Any]:
+    """Compile normalized Demo Studio crop_config (center or gaming split) into a render plan."""
+    try:
+        metadata = video_renderer.probe_video(source_path)
+    except video_renderer.RenderError:
+        metadata = {"width": 1920, "height": 1080}
+    source_w, source_h = int(metadata["width"]), int(metadata["height"])
+    mode = str((crop_cfg or {}).get("mode") or "center").lower()
+
+    if mode in ("gaming_top_facecam", "gaming_bottom_facecam"):
+        facecam_pos = (
+            "bottom"
+            if mode == "gaming_bottom_facecam"
+            else str(crop_cfg.get("facecam_position") or "top").lower()
+        )
+        return {
+            "layout": "gaming_split",
+            "source": {"w": source_w, "h": source_h},
+            "output": {"width": int(output_size[0]), "height": int(output_size[1])},
+            "gaming": {
+                "facecam_position": facecam_pos,
+                "split_ratio": max(0.25, min(0.75, float(crop_cfg.get("split_ratio", 0.5)))),
+                "facecam": dict(crop_cfg.get("facecam") or {"x": 0.02, "y": 0.62, "w": 0.28, "h": 0.34, "fit": "cover"}),
+                "gameplay": dict(crop_cfg.get("gameplay") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "fit": "contain_blur"}),
+            },
+        }
+
+    center_region = dict((crop_cfg or {}).get("center") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "fit": "cover"})
+    is_full_cover = (
+        float(center_region.get("x", 0.0)) <= 0.001
+        and float(center_region.get("y", 0.0)) <= 0.001
+        and float(center_region.get("w", 1.0)) >= 0.999
+        and float(center_region.get("h", 1.0)) >= 0.999
+        and str(center_region.get("fit", "cover")).lower() == "cover"
+    )
+    if is_full_cover:
+        plan = _fallback_crop_plan(
+            source_path, start, end, target_aspect=target_aspect, center_override=0.5
+        )
+        plan["output"] = {"width": int(output_size[0]), "height": int(output_size[1])}
+        return plan
+
+    return {
+        "layout": "static_crop",
+        "source": {"w": source_w, "h": source_h},
+        "output": {"width": int(output_size[0]), "height": int(output_size[1])},
+        "region": center_region,
+    }
+
+
 def _fallback_crop_plan(
     source_path: str,
     start: float,
     end: float,
     target_aspect: float = 9.0 / 16.0,
+    *,
+    center_override: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Static centered crop for the requested format when tracking fails."""
+    """Static centered crop for the requested format when tracking fails or Center mode is chosen."""
     try:
         metadata = video_renderer.probe_video(source_path)
     except video_renderer.RenderError:
@@ -1208,7 +1407,7 @@ def _fallback_crop_plan(
         crop_w = float(source_w)
         crop_h = min(float(source_h), crop_w / target_aspect)
         axis = "y"
-    center = 0.5 if axis == "x" else 0.45
+    center = center_override if center_override is not None else (0.5 if axis == "x" else 0.45)
     duration = max(0.5, end - start)
     series = [[round(t, 3), center] for t in [0.0, round(duration, 3)]]
     return {
@@ -1380,35 +1579,101 @@ def run_render_only(job: Job, clip_id: str, options: Dict[str, Any]) -> Dict[str
     elif not Path(source_path).is_file():
         raise RenderJobError(f"Source media not found: {source_path}")
 
-    emit_stage(job, "tracking", "running", 0.05, "Recomputing crop plan")
-    try:
-        plan = face_tracker.track_clip(source_path, render_start, render_end)
-    except Exception as exc:
-        plan = _fallback_crop_plan(
-            source_path, render_start, render_end, target_aspect=target_aspect
-        )
-        emit_stage(job, "tracking", "running", 0.1, f"Face tracking unavailable ({exc}); centered crop")
-    requested_layout = (options or {}).get("layout_type")
-    plan = _select_crop_plan_layout(
-        plan,
-        requested_layout or clip.layout_type,
-        require_split=requested_layout == "split",
+    opts = options or {}
+    req_crop_cfg = opts.get("crop_config")
+    crop_cfg_dict = (
+        req_crop_cfg
+        if isinstance(req_crop_cfg, dict)
+        else (_parse_json_dict(clip.crop_config_json) or _parse_json_dict(project.crop_config_json))
     )
-    plan = _retarget_crop_plan(plan, target_aspect, output_size)
+    req_caption_cfg = opts.get("caption_config")
+    caption_cfg_dict = (
+        req_caption_cfg
+        if isinstance(req_caption_cfg, dict)
+        else (_parse_json_dict(clip.caption_config_json) or _parse_json_dict(project.caption_config_json))
+    )
+    crop_mode = str((crop_cfg_dict or {}).get("mode") or "auto")
+    requested_layout = opts.get("layout_type")
+
+    use_custom_crop = bool(
+        crop_cfg_dict
+        and crop_mode in ("center", "gaming_top_facecam", "gaming_bottom_facecam")
+        and requested_layout not in ("solo", "split")
+    )
+
+    if use_custom_crop and crop_cfg_dict is not None:
+        emit_stage(job, "tracking", "running", 0.08, f"Applying {crop_mode} framing")
+        plan = _build_custom_crop_plan(
+            crop_cfg_dict,
+            source_path,
+            render_start,
+            render_end,
+            target_aspect=target_aspect,
+            output_size=output_size,
+        )
+        next_layout = "gaming_split" if crop_mode.startswith("gaming_") else "center"
+    else:
+        emit_stage(job, "tracking", "running", 0.05, "Recomputing crop plan")
+        try:
+            plan = face_tracker.track_clip(source_path, render_start, render_end)
+        except Exception as exc:
+            plan = _fallback_crop_plan(
+                source_path, render_start, render_end, target_aspect=target_aspect
+            )
+            emit_stage(job, "tracking", "running", 0.1, f"Face tracking unavailable ({exc}); centered crop")
+        plan = _select_crop_plan_layout(
+            plan,
+            requested_layout or clip.layout_type,
+            require_split=requested_layout == "split",
+        )
+        plan = _retarget_crop_plan(plan, target_aspect, output_size)
+        next_layout = str(plan.get("layout") or clip.layout_type)
+
     plan["output"] = {
         "format": project.output_format,
         "width": output_size[0],
         "height": output_size[1],
     }
-    update_clip(clip_id, crop_plan_json=json.dumps(plan), status="rendering")
 
-    style = (options or {}).get("subtitle_style") or config.get_setting("subtitle_style", "lower_third")
-    font = config.get_setting("subtitle_font", "Impact")
-    ass_path = subtitle_service.build_ass(
-        subtitle_service.clip_words(words, clip.start_time, clip.end_time),
-        clip_dir / "karaoke.ass", style=style, font=font,
-        output_size=output_size,
+    custom_words_raw = opts.get("custom_words")
+    custom_words_json = clip.custom_words_json
+    clip_word_list: List[Dict[str, Any]]
+    if isinstance(custom_words_raw, list):
+        clip_word_list = [dict(item) for item in custom_words_raw if str(item.get("word", "")).strip()]
+        custom_words_json = json.dumps(clip_word_list, ensure_ascii=False)
+    elif clip.custom_words_json:
+        try:
+            clip_word_list = json.loads(clip.custom_words_json)
+        except json.JSONDecodeError:
+            clip_word_list = subtitle_service.clip_words(words, clip.start_time, clip.end_time)
+    else:
+        clip_word_list = subtitle_service.clip_words(words, clip.start_time, clip.end_time)
+
+    update_clip(
+        clip_id,
+        layout_type=next_layout,
+        crop_plan_json=json.dumps(plan),
+        crop_config_json=json.dumps(crop_cfg_dict) if crop_cfg_dict else clip.crop_config_json,
+        caption_config_json=json.dumps(caption_cfg_dict) if caption_cfg_dict else clip.caption_config_json,
+        custom_words_json=custom_words_json,
+        status="rendering",
     )
+
+    style = opts.get("subtitle_style") or (caption_cfg_dict or {}).get("position_preset") or config.get_setting("subtitle_style", "lower_third")
+    font = opts.get("subtitle_font") or (caption_cfg_dict or {}).get("font") or config.get_setting("subtitle_font", "Impact")
+    try:
+        ass_path = subtitle_service.build_ass(
+            clip_word_list,
+            clip_dir / "karaoke.ass",
+            style=style,
+            font=font,
+            output_size=output_size,
+            caption_config=caption_cfg_dict,
+        )
+    except ValueError:
+        ass_path = subtitle_service.write_empty_ass(
+            clip_dir / "empty.ass", output_size=output_size
+        )
     output_path = video_renderer.resolve_clip_output_path(
         config.output_dir() / clip.project_id,
         clip.title,
@@ -1761,6 +2026,67 @@ def save_clip_copy(clip_id: str, payload: ClipSaveRequest) -> Dict[str, Any]:
     except OSError as exc:
         raise HTTPException(status_code=400, detail={"error": "SAVE_FAILED", "message": f"Could not save short: {exc}"}) from exc
     return {"saved_path": str(dest), "filename": dest.name}
+
+
+@app.post("/api/source/preview-frame", dependencies=[Depends(require_license)])
+def preview_source_frame(payload: SourcePreviewRequest) -> Dict[str, Any]:
+    source_value = payload.source_value.strip()
+    if payload.source_type == "url" and not video_renderer.is_url(source_value):
+        raise HTTPException(status_code=422, detail={"error": "INVALID_URL", "message": "Source must be an http(s) URL."})
+    if payload.source_type == "file" and not Path(source_value).is_file():
+        raise HTTPException(status_code=422, detail={"error": "FILE_NOT_FOUND", "message": f"File not found: {source_value}"})
+    try:
+        return video_renderer.extract_preview_frame(
+            payload.source_type, source_value, at_seconds=payload.at_seconds
+        )
+    except video_renderer.RenderError as exc:
+        raise HTTPException(status_code=400, detail={"error": "PREVIEW_FAILED", "message": str(exc)}) from exc
+
+
+@app.post("/api/source/detect-facecam", dependencies=[Depends(require_license)])
+def detect_source_facecam(payload: DetectFacecamRequest) -> Dict[str, Any]:
+    box = face_tracker.detect_facecam_box_from_data_url(payload.image_data_url)
+    return {"facecam": box}
+
+
+@app.get("/api/clips/{clip_id}/captions", dependencies=[Depends(require_license)])
+def get_clip_captions(clip_id: str) -> Dict[str, Any]:
+    clip = get_clip(clip_id)
+    if clip is None:
+        raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Clip not found."})
+    project = get_project(clip.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail={"error": "NOT_FOUND", "message": "Project not found."})
+
+    words: List[Dict[str, Any]]
+    if clip.custom_words_json:
+        try:
+            words = json.loads(clip.custom_words_json)
+        except json.JSONDecodeError:
+            words = []
+    else:
+        transcript_words: List[Dict[str, Any]] = []
+        if project.transcript_json:
+            try:
+                transcript_words = json.loads(project.transcript_json).get("words", [])
+            except json.JSONDecodeError:
+                transcript_words = []
+        words = subtitle_service.clip_words(transcript_words, clip.start_time, clip.end_time)
+
+    crop_cfg = _parse_json_dict(clip.crop_config_json) or _parse_json_dict(project.crop_config_json)
+    caption_cfg = _parse_json_dict(clip.caption_config_json) or _parse_json_dict(project.caption_config_json)
+    return {
+        "clip_id": clip.id,
+        "source_type": project.source_type,
+        "source_value": project.source_value,
+        "start_time": clip.start_time,
+        "end_time": clip.end_time,
+        "output_format": project.output_format,
+        "layout_type": clip.layout_type,
+        "words": words,
+        "crop_config": crop_cfg,
+        "caption_config": caption_cfg,
+    }
 
 
 @app.post("/api/clips/{clip_id}/seo", dependencies=[Depends(require_license)])
